@@ -332,7 +332,12 @@ With [chat persistence](../persistence/chat-persistence), a reload shows each an
 | The user cancelled | `error` | Not set | `outcome: 'cancelled'` |
 | The user answered, and no result is stored yet | `approval-responded` | `true` or `false` | None |
 
-A request can carry a denial only in its messages: a `tool-call` part in `approval-responded` state with `approved: false`, and no `resume` entry. `chat()` then writes the denied result, the same as for a `resume` entry.
+A request can also carry the answer only in its messages, with no `resume` entry. `chat()` reads each of these as the answer of the user:
+
+- A `tool-call` part in `approval-responded` state, with `approved: true` or `false`.
+- A marked reply row, for example from a stored thread: an approval reply (`toolResultKind: 'approval'`), or a denial reply (`toolResultOutcome: 'denied'` with no error text).
+
+An approved call then runs. A denied call gets the denied result, the same as for a `resume` entry.
 
 On the server, add `withPersistence` and a `GET` to the route from step 2:
 

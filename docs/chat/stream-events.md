@@ -266,6 +266,7 @@ The rules for the start of a run:
 - Every run starts with one `RUN_STARTED`, before any other event. This is also true with `outputSchema`.
 - A resumed request sends `RUN_STARTED` before the results of the calls that it answers.
 - If the adapter does not send `RUN_STARTED` first, `chat()` sends its own.
+- If the adapter sends `RUN_STARTED` first, the stream sends that one. It keeps the fields of the adapter, such as the model name in `metadata.tanstack.model`.
 
 The rules for steps:
 
@@ -365,7 +366,7 @@ const { messages } = useChat({
 
 - The events of the child carry `subagentRunId`.
 - A child that waits for an interrupt ends with `SUBAGENT_FINISHED` and `outcome: { type: 'suspended' }`.
-- If a routed child fails, each sibling that waits is stopped. Its waiting tool call gets a cancelled `TOOL_CALL_RESULT`, then the sibling gets `SUBAGENT_ERROR` with the message `Stopped`. Then the run ends with `RUN_ERROR`.
+- If a routed child fails, each sibling that waits gets `SUBAGENT_ERROR` with the message `Stopped`. Before that, its waiting tool call, if it has one, gets a cancelled `TOOL_CALL_RESULT`. Then the run ends with `RUN_ERROR`.
 - In request messages, each message of the child carries `subagentRunId`.
 
 See [Subagents](./subagents).

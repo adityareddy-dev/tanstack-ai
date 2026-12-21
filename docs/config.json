@@ -267,7 +267,7 @@
           "label": "Agentic Cycle",
           "to": "chat/agentic-cycle",
           "addedAt": "2026-04-15",
-          "updatedAt": "2026-12-16"
+          "updatedAt": "2026-12-21"
         },
         {
           "label": "Thinking & Reasoning",
@@ -433,7 +433,7 @@
           "label": "Client Tools",
           "to": "tools/client-tools",
           "addedAt": "2026-04-15",
-          "updatedAt": "2026-12-14"
+          "updatedAt": "2026-12-21"
         },
         {
           "label": "WebMCP Tools",
@@ -451,7 +451,7 @@
           "label": "Tool Approval Flow",
           "to": "tools/tool-approval",
           "addedAt": "2026-04-15",
-          "updatedAt": "2026-12-17"
+          "updatedAt": "2026-12-21"
         },
         {
           "label": "Provider Tools",
@@ -2361,7 +2361,7 @@
           "label": "Event metadata",
           "to": "protocol/metadata",
           "addedAt": "2026-08-21",
-          "updatedAt": "2026-12-17"
+          "updatedAt": "2026-12-21"
         },
         {
           "label": "Custom Events Reference",

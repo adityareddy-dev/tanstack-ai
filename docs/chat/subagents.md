@@ -385,7 +385,11 @@ export function CleanupPanel() {
 
 While the child waits, its card has `status: 'suspended'` and `interruptIds`. After you approve, the card shows the tool result and the reply of the child. Client tools in a child work the same way.
 
-If a routed child fails while a sibling waits, `chat()` stops the sibling. First, the waiting tool call of the sibling gets a cancelled result (`outcome: 'cancelled'`). Then its card gets `status: 'error'` with the error `Stopped`, and loses its `interruptIds`. The run ends with the error of the failed child.
+If a routed child fails while a sibling waits, `chat()` stops the sibling. This is true for any wait, for example on an approval, a client tool, or MCP input:
+
+1. The waiting tool call of the sibling gets a cancelled result (`outcome: 'cancelled'`). A wait on MCP input has no tool call, so it gets no result.
+2. The card gets `status: 'error'` with the error `Stopped`, and loses its `interruptIds`.
+3. The run ends with the error of the failed child.
 
 How the resume continues:
 
