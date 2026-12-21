@@ -79,6 +79,8 @@ export default defineWorkflow('pr', {
     timeoutMinutes: 360,
     // The gap check holds every oracle test in memory: the default size ran out of memory.
     size: 'xlarge',
+    // One cell for each `part` line of the gap check script in .source/oracle-gap-check.ts.
+    matrix: { shard: [1, 2, 3, 4, 5] },
     checkout: { depth: 0 },
     env: { NX_NO_CLOUD: 'true' },
     egress: [
@@ -95,7 +97,8 @@ export default defineWorkflow('pr', {
       { name: 'Install dependencies', run: 'pnpm install --frozen-lockfile' },
       {
         name: 'Run the oracle gap check',
-        do: (ctx) => ctx.sh`ORACLE_BASE=${ctx.base} bash -ec ${oracleGapCheck}`,
+        do: (ctx) =>
+          ctx.sh`ORACLE_BASE=${ctx.base} ORACLE_SHARD=${ctx.matrix.shard} bash -ec ${oracleGapCheck}`,
       },
     ],
   })

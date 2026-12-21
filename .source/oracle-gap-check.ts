@@ -6,8 +6,12 @@
 // on an xlarge container, and the check gets a 24 GB heap and one context (--contexts 1). oracle-gaps
 // exits 0 also when it finds gaps, so the check reads its last `done` line: only `done completed, 0 gaps` passes,
 // and a provisional report (a failing oracle) fails. It prints summary.md in each case where it exists. A branch
-// without a package's oracle config has nothing to check there. Every package runs, and the script fails at the end
+// without a package's oracle config has nothing to check there. Every part runs, and the script fails at the end
 // when one of them failed.
+//
+// Each `part` line checks one owned source file. With ORACLE_SHARD set to n, only the nth part runs, so CI runs the
+// parts as parallel matrix cells (one cell per part). Every part runs all the laws of its package, and every
+// mutant belongs to one source file, so the parts together judge the same mutants as one run of all the files.
 //
 // With ORACLE_BASE set (a pull request), a package that the pull request does not affect is skipped, and only the
 // mutants on lines changed since the merge base with ORACLE_BASE are judged (--diff-base): a full check of every
@@ -52,7 +56,18 @@ check() {
       ;;
   esac
 }
-check @tanstack/ai packages/ai src/activities/chat/messages.ts,src/activities/chat/stream/processor.ts,src/activities/chat/index.ts,src/utilities/subagent-wire.ts @tanstack/ai-utils,@tanstack/ai-event-client
-check @tanstack/ai-persistence packages/ai-persistence src/subagent-runs.ts @tanstack/ai
+shard=0
+part() {
+  shard=$((shard + 1))
+  if [ -n "\${ORACLE_SHARD:-}" ] && [ "$ORACLE_SHARD" != "$shard" ]; then
+    return 0
+  fi
+  check "$@"
+}
+part @tanstack/ai packages/ai src/activities/chat/index.ts @tanstack/ai-utils,@tanstack/ai-event-client
+part @tanstack/ai packages/ai src/activities/chat/stream/processor.ts @tanstack/ai-utils,@tanstack/ai-event-client
+part @tanstack/ai packages/ai src/activities/chat/messages.ts @tanstack/ai-utils,@tanstack/ai-event-client
+part @tanstack/ai packages/ai src/utilities/subagent-wire.ts @tanstack/ai-utils,@tanstack/ai-event-client
+part @tanstack/ai-persistence packages/ai-persistence src/subagent-runs.ts @tanstack/ai
 exit "$failed"
 `
