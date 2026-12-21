@@ -463,6 +463,45 @@ describe('convertMessagesToModelMessages: subagent cards', () => {
     expect(convertMessagesToModelMessages(wire)[0]?.content).toBeNull()
   })
 
+  it("gives the parent's history the card block, a blank line, then main's text, as UI messages and on the wire", () => {
+    // A handoff: the card sits on main's answer, before main's text.
+    const chat: Array<UIMessage> = [
+      { id: 'u1', role: 'user', parts: [{ type: 'text', content: 'Go' }] },
+      {
+        id: 'a1',
+        role: 'assistant',
+        parts: [
+          {
+            type: 'subagent',
+            subagent: {
+              id: 'sa-1',
+              name: 'helper',
+              status: 'finished',
+              messages: [
+                {
+                  id: 'c1',
+                  role: 'assistant',
+                  parts: [{ type: 'text', content: 'Notes.' }],
+                },
+              ],
+            },
+          },
+          { type: 'text', content: 'Main' },
+        ],
+      },
+    ]
+    const wire = uiMessagesToWire(chat) as Array<UIMessage | ModelMessage>
+    const text = (messages: Array<ModelMessage>) =>
+      messages.find((m) => m.role === 'assistant')?.content
+
+    expect(text(convertMessagesToModelMessages(chat))).toBe(
+      'helper:\nNotes.\n\nMain',
+    )
+    expect(text(convertMessagesToModelMessages(wire))).toBe(
+      'helper:\nNotes.\n\nMain',
+    )
+  })
+
   it("keeps the text of a grandchild that a child's tool call started out of the history", () => {
     // The child's agent tool call started the grandchild: its result is the
     // grandchild's report, as for a child that a tool call starts.

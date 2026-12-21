@@ -4196,14 +4196,13 @@ class TextEngine<
     for (const message of originalMessages) {
       // A marked reply row that a store or an older client sends with no
       // resume entry is the user's answer. A tool-call part's answer wins.
-      const replyId =
+      const answer =
         message.role === 'tool' && typeof message.toolCallId === 'string'
-          ? `approval_${message.toolCallId}`
+          ? replyAnswer(message)
           : undefined
-      if (replyId !== undefined && !approvals.has(replyId)) {
-        if (isApprovalReply(message)) approvals.set(replyId, true)
-        else if (isDenialReply(message)) approvals.set(replyId, false)
-      }
+      const replyId = `approval_${message.toolCallId}`
+      if (answer !== undefined && !approvals.has(replyId))
+        approvals.set(replyId, answer)
       // Check for UIMessage format (parts array) - extract client tool results and approvals
       if (message.role === 'assistant' && message.parts) {
         for (const part of message.parts) {
@@ -4241,28 +4240,8 @@ class TextEngine<
     for (const [toolCallId, result] of this.resumeClientToolResults) {
       clientToolResults.set(toolCallId, result)
     }
-
-    // Also check current messages for any additional tool results (from server tools)
-    for (const message of this.messages) {
-      // Check for ModelMessage format (role: 'tool' messages contain tool results)
-      // This handles results sent back from the client after executing client-side tools
-      if (message.role === 'tool' && message.toolCallId) {
-        // Skip approval and denial replies. They are NOT real client tool
-        // results: uiMessageToModelMessages writes them for answered tools
-        // that have not run. Treating them as results would prevent the
-        // server from requesting actual client-side execution after approval
-        // (#225), and would run a denied call.
-        if (isApprovalReply(message) || isDenialReply(message)) continue
-        // Parse content back to original output (was stringified by
-        // uiMessageToModelMessages). Multimodal results carry an
-        // Array<ContentPart> directly — pass it through without parsing.
-        const output: unknown = Array.isArray(message.content)
-          ? message.content
-          : parseToolOutput(message.content as string, message.metadata)
-        clientToolResults.set(message.toolCallId, output)
-      }
-    }
-
+    // A tool row that is no reply is a result, and it completes its call
+    // (getPendingToolCallsFromMessages): no pending call reads it here.
     return { approvals, clientToolResults }
   }
 
@@ -5123,8 +5102,7 @@ class TextEngine<
       if (
         message.role === 'tool' &&
         message.toolCallId &&
-        !isApprovalReply(message) &&
-        !isDenialReply(message) &&
+        replyAnswer(message) === undefined &&
         !this.resumeDeniedToolResults.has(message.toolCallId)
       ) {
         completedToolIds.add(message.toolCallId)
@@ -7587,6 +7565,17 @@ async function* streamWithChildUsage(
       ? withChildUsage(chunk, sink)
       : chunk
   }
+}
+
+/**
+ * The user's answer that a tool row holds: true for an approval reply,
+ * false for a denial reply, undefined for a result. A call whose row is a
+ * result is complete; a reply is the answer to a call that has not run.
+ */
+function replyAnswer(message: ModelMessage): boolean | undefined {
+  if (isApprovalReply(message)) return true
+  if (isDenialReply(message)) return false
+  return undefined
 }
 
 /**

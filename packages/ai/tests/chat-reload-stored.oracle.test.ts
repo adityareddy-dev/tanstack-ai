@@ -81,6 +81,7 @@ import {
   runsTools,
   seen,
   setupFailure,
+  strayOf,
   withOldRows,
 } from './chat-reload.oracle-model'
 import type {
@@ -470,8 +471,13 @@ oracleProperty<History, Expected>({
           : 'parts'
     for (const checkpoint of ['chat user content', 'wire user content']) {
       const content = seen(observations, checkpoint)?.value
+      // A dropped message, or one with no content, matches no owed form.
       const shown =
-        typeof content === 'string' || content === null ? content : 'parts'
+        typeof content === 'string' || content === null
+          ? content
+          : Array.isArray(content)
+            ? 'parts'
+            : 'no content'
       const verdict = differs(
         checkpoint,
         USER_CONTENT,
@@ -528,9 +534,9 @@ oracleProperty<History, Expected>({
   id: 'chat-reload/denied-row-keeps-place',
   law: {
     statement:
-      "For every run that answers a call with a denied result while the request's rows hold an earlier row of that call, the stored row of the denied result keeps the earlier row's id and createdAt. This holds also when the earlier row is the denial reply of an older store, with no reply mark, and the request sends the denial as a resume entry, and when the store keeps a stray row of another role that carries the call's id: that row is no answer and no result of the call. The stored row is the denied result the run writes, with its error text.",
+      "For every run that answers a call with a denied result while the request's rows hold an earlier row of that call, the stored row of the denied result keeps the earlier row's id and createdAt. This holds also when the earlier row is the denial reply of an older store, with no reply mark, and the request sends the denial as a resume entry, and when the store keeps a stray row of another role that carries the call's id: that row is no answer and no result of the call. The stored row is the denied result the run writes, with its error text. When the request sends the client's chat, whose tool-call part holds the denial, and the store's reply row with the other answer, the part wins: the call is denied.",
     authority:
-      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-17 (seventeenth round): a denied or cut result keeps the earlier row's id and date. 2026-12-21 (eighteenth round): chat() reads a marked denial reply row sent without a resume entry as the user's answer. 2026-12-21 (nineteenth round): an unmarked denial row of an older store, with the denial in a resume entry. 2026-12-21 (twentieth round): a stored row of another role that carries a toolCallId (M2581). tool-result.ts isDenialReply: the denied result a run writes always has its error text. index.ts buildToolResultChunks: only a denied result or replaceExisting (the cut calls of an answer at the output limit) keeps the old message's fields.",
+      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-17 (seventeenth round): a denied or cut result keeps the earlier row's id and date. 2026-12-21 (eighteenth round): chat() reads a marked denial reply row sent without a resume entry as the user's answer. 2026-12-21 (nineteenth round): an unmarked denial row of an older store, with the denial in a resume entry. 2026-12-21 (twentieth round): a stored row of another role that carries a toolCallId (M2581). 2026-12-21 (twenty-first round): when a chat holds an answered tool-call part and a marked reply row of the same call with different answers, the part wins; a denied client gate beside a client call that is answered later, at a boundary pause. tool-result.ts isDenialReply: the denied result a run writes always has its error text. index.ts buildToolResultChunks: only a denied result or replaceExisting (the cut calls of an answer at the output limit) keeps the old message's fields.",
     limits:
       "The earlier row is the denial reply of a store that keeps the client's chat before the run, with an id and a time on each tool row. The earlier row of a cut call is the one chat() writes in the same run, with no id or time, so the cut half is not judged.",
   },
@@ -558,19 +564,20 @@ oracleProperty<History, Expected>({
     const row = rows.find(
       (r) => r.role === 'tool' && r.toolCallId === GATE_CALL,
     )
+    // The answered part wins over a store's reply row with the other
+    // answer: the earlier row there is the reply of the client's chat.
+    const owesPlace = strayOf(plan) !== 'answer'
     return (
       differs(
         'stored rows after the store',
         DENIED_ROW,
         {
-          id: row?.id,
-          createdAt: row?.createdAt,
+          ...(owesPlace && { id: row?.id, createdAt: row?.createdAt }),
           approved: row?.metadata?.tanstack?.approval?.approved,
           denied: row?.error !== undefined,
         },
         {
-          id: `stored-${GATE_CALL}`,
-          createdAt: STORED_AT,
+          ...(owesPlace && { id: `stored-${GATE_CALL}`, createdAt: STORED_AT }),
           approved: false,
           denied: true,
         },

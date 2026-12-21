@@ -264,6 +264,26 @@ describe('StreamProcessor', () => {
       expect(processor.getMessages()).toHaveLength(2)
     })
 
+    it('ends a run when an initial message has no parts', () => {
+      // Some callers pass ModelMessage-shaped history. A run end looks at
+      // every message for subagent card hosts, so it must not need parts.
+      const processor = new StreamProcessor({
+        initialMessages: [
+          { id: 'u1', role: 'user', content: 'hi' },
+        ] as unknown as Array<UIMessage>,
+      })
+      processor.processChunk(ev.runStarted())
+      processor.processChunk(ev.textStart())
+      processor.processChunk(ev.textContent('Hello'))
+      processor.processChunk(ev.textEnd())
+
+      expect(() => processor.processChunk(ev.runFinished())).not.toThrow()
+      expect(processor.getMessages().map((message) => message.id)).toEqual([
+        'u1',
+        'msg-1',
+      ])
+    })
+
     it('should use custom chunkStrategy', () => {
       const shouldEmit = vi.fn().mockReturnValue(false)
       const strategy: ChunkStrategy = { shouldEmit }

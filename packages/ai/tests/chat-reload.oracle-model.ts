@@ -309,8 +309,16 @@ export interface History {
   oldRows: boolean
   /** The store keeps a stray row before the gate's reply: a row of another
    * role (assistant) that carries the gate call's toolCallId, with plain
-   * text or with the text of the approval reply. */
-  strayRow: 'none' | 'plain' | 'reply'
+   * text or with the text of the approval reply. With `answer`, the request
+   * sends the client's chat, with its answered tool-call part, and then the
+   * store's reply row of the gate with the other answer. */
+  strayRow: 'none' | 'plain' | 'reply' | 'answer'
+  /** After the run, a late MESSAGES_SNAPSHOT of the chat comes with no run
+   * open (a client that joins late), and then the stream ends. */
+  lateSnapshot: boolean
+  /** The client gets the last request's RUN_FINISHED a second time (a
+   * stream end replayed after a reconnect). */
+  replaysEnd: boolean
 }
 
 /** The user's answer to the gate call's approval, and the value the gate
@@ -715,6 +723,8 @@ const historyFields = {
   storedChat: fc.boolean(),
   oldRows: fc.constant(false),
   strayRow: fc.constant('none' as const),
+  lateSnapshot: fc.constant(false),
+  replaysEnd: fc.constant(false),
   approval: approvals(ASIDES),
 }
 
@@ -729,7 +739,9 @@ export const historyWithOldRows: fc.Arbitrary<History> = fc.record({
     'none' as const,
     'plain' as const,
     'reply' as const,
+    'answer' as const,
   ),
+  approval: approvals([...ASIDES, 'client later']),
 })
 
 /** The histories of the harness-child law: also a harness child that the
@@ -745,6 +757,16 @@ export const historyStoppingAfterResume: fc.Arbitrary<History> = fc.record({
   ...historyFields,
   stopsAfterResume: fc.boolean(),
   approval: approvals([...ASIDES, 'client later']),
+})
+
+/** The histories of the stream-end law: also a late snapshot after the
+ * run, and a stream end that comes twice, after middleware that ends the
+ * request after its resumed tools. */
+export const historyWithStreamEnds: fc.Arbitrary<History> = fc.record({
+  ...historyFields,
+  stopsAfterResume: fc.boolean(),
+  lateSnapshot: fc.boolean(),
+  replaysEnd: fc.boolean(),
 })
 
 /** The histories of the user-content law: also a user message with no
@@ -870,6 +892,34 @@ export const keepsDeniedRow = (plan: History) =>
 /** The time a store gives the tool rows it keeps. */
 export const STORED_AT = '2026-01-02T03:04:05.000Z'
 
+/** The stray row of a store that keeps the chat which denies a gate with
+ * nothing beside it, the case the stray rows judge. */
+export const strayOf = (plan: History): History['strayRow'] =>
+  storesChat(plan) &&
+  plan.approval?.decision === 'denied' &&
+  plan.approval.aside === 'none'
+    ? plan.strayRow
+    : 'none'
+
+/** The store's reply row of the gate with the answer the client did not
+ * give, marked as a reply. */
+function otherAnswerRow(plan: History): ModelMessage {
+  const approved = plan.approval?.decision !== 'approved'
+  return {
+    id: `stored-${GATE_CALL}`,
+    role: 'tool',
+    toolCallId: GATE_CALL,
+    content: approved
+      ? '{"approved":true,"pendingExecution":true,"message":"User approved this action"}'
+      : '{"approved":false,"message":"User denied this action"}',
+    metadata: {
+      tanstack: approved
+        ? { toolResultKind: 'approval' }
+        : { toolResultOutcome: 'denied' },
+    },
+  }
+}
+
 /** The rows a store keeps: each tool row gets an id and a time. The rows
  * of an older store have no `metadata.tanstack` on tool rows (no reply
  * marks). */
@@ -958,6 +1008,14 @@ export const stopsAfterResume = (plan: History) =>
   // answering request wait, so it has no tool phase to stop.
   plan.approval.aside !== 'client later' &&
   !isUnsent(plan)
+
+/** A late snapshot comes after a run that finishes, then the stream ends. */
+export const joinsLate = (plan: History) =>
+  plan.lateSnapshot && !lastCallFails(plan)
+
+/** The loop-stopped stream end of a request that middleware ends comes
+ * twice. */
+const replaysEnd = (plan: History) => plan.replaysEnd && stopsAfterResume(plan)
 
 /** The tool calls of the round run (a cut answer's calls never run). */
 export const runsTools = (r: Round) => !r.cut
@@ -1144,6 +1202,8 @@ const STATES = [
   'an older store keeps the chat that answers the gate',
   'the client answers a call beside the gate in a later request',
   'a stray row of another role carries the gate call id',
+  'a late snapshot after the run, then the stream ends',
+  'the stream end of a request that middleware ends comes twice',
 ] as const
 
 const isObject = (value: Json): value is { [k: string]: Json } =>
@@ -1199,7 +1259,9 @@ function reachedStates(planned: History): Array<string> {
   if (hasHarnessChild(planned) && plan.harnessFirst) states.push(STATES[73])
   if (storesChat(planned) && plan.oldRows && plan.approval?.via === 'resume')
     states.push(STATES[74])
-  if (storesChat(planned) && plan.strayRow !== 'none') states.push(STATES[76])
+  if (storesChat(planned) && strayOf(plan) !== 'none') states.push(STATES[76])
+  if (joinsLate(plan)) states.push(STATES[77])
+  if (replaysEnd(plan)) states.push(STATES[78])
   if (
     planned.approval?.aside === 'client later' &&
     planned.approval.via === 'messages'
@@ -3868,6 +3930,8 @@ async function runAndReload(
         ? chat({ ...run, outputSchema: OUTPUT_SCHEMA, stream: true })
         : chat(run)
     }
+    // The last RUN_FINISHED of the parent that the client read.
+    let lastRunFinished: StreamChunk | undefined
     // The client reads each chunk of the stream, or of the event log.
     const read = (chunk: StreamChunk) => {
       requestEvents++
@@ -3878,6 +3942,7 @@ async function runAndReload(
       if (chunk.type === 'RUN_ERROR') runErrors.push(chunk.message)
       if (chunk.type === 'RUN_FINISHED' && chunk.outcome?.type === 'interrupt')
         interrupts = chunk.outcome.interrupts
+      if (chunk.type === 'RUN_FINISHED' && isOwn) lastRunFinished = chunk
       const event = lifecycleEvent(chunk)
       const repeats =
         (event === 'output' || event === 'event') && lifecycle.at(-1) === event
@@ -3955,13 +4020,15 @@ async function runAndReload(
           parentRunId,
           messages: fromServer
             ? thread
-            : fromStore
-              ? storedRows(
-                  convertMessagesToModelMessages(clientChat),
-                  oldStore,
-                  plan.strayRow,
-                )
-              : clientChat,
+            : fromStore && strayOf(plan) === 'answer'
+              ? [...clientChat, otherAnswerRow(plan)]
+              : fromStore
+                ? storedRows(
+                    convertMessagesToModelMessages(clientChat),
+                    oldStore,
+                    strayOf(plan),
+                  )
+                : clientChat,
           ...(resume && { resume }),
           // Middleware ends the run after the gate's result.
           ...(stopsAfterResume(plan) && {
@@ -4108,6 +4175,20 @@ async function runAndReload(
         showOutput(clientCallId(i))
       })
       transcript = convertMessagesToModelMessages(processor.getMessages())
+    }
+    // A stream end replayed after a reconnect: the same loop-stopped
+    // RUN_FINISHED of the request that middleware ended, again.
+    if (replaysEnd(plan) && lastRunFinished !== undefined)
+      processor.processChunk(lastRunFinished)
+    // A client that joins late gets the chat as a snapshot with no run open,
+    // and then the stream ends.
+    if (joinsLate(plan)) {
+      processor.processChunk({
+        type: EventType.MESSAGES_SNAPSHOT,
+        messages: uiMessagesToWire(processor.getMessages()),
+        timestamp: 0,
+      })
+      processor.finalizeStream()
     }
   } catch (error) {
     runErrors.push(errorText(error))
@@ -4358,11 +4439,16 @@ function runForeign(
     processor.processChunk({ ...at, ...run, type: EventType.RUN_STARTED })
     for (const event of events) processor.processChunk(event)
     // The call's model is on every event; its response id comes at the end.
+    // A call that ends on tool calls says so, with no TanStack metadata.
+    const callsTools = events.some(
+      (event) => event.type === EventType.TOOL_CALL_START,
+    )
     processor.processChunk({
       ...at,
       ...run,
       type: EventType.RUN_FINISHED,
       responseId: FOREIGN_RESPONSE,
+      ...(callsTools && { finishReason: 'tool_calls' as const }),
     })
     observe('foreign chat', data(processor.getMessages()))
   } catch (error) {
@@ -4498,6 +4584,10 @@ const OLD_ROWS = STATES[74]
 const ASIDE_LATER = STATES[75]
 /** A stray row in the store's rows: only the denied-row law runs it. */
 const STRAY_ROW = STATES[76]
+/** A late snapshot after the run: only the stream-end law runs it. */
+const LATE_SNAPSHOT = STATES[77]
+/** A stream end that comes twice: only the stream-end law runs it. */
+const REPLAYED_END = STATES[78]
 /** The states only one law's own histories enter. */
 const ONE_LAW_STATES: ReadonlyArray<string> = [
   NO_PARTS,
@@ -4506,6 +4596,8 @@ const ONE_LAW_STATES: ReadonlyArray<string> = [
   OLD_ROWS,
   ASIDE_LATER,
   STRAY_ROW,
+  LATE_SNAPSHOT,
+  REPLAYED_END,
 ]
 
 const history$ = {
@@ -4622,7 +4714,7 @@ export const withOldRows = {
     ...enteringOnly('a store keeps the chat that answers the gate').constructed,
     // A row of another role that carries the gate call's id is no answer
     // and no result of that call (decision, 2026-12-21, twentieth round).
-    ...(['plain', 'reply'] as const).map((stray, n) => ({
+    ...(['plain', 'reply', 'answer'] as const).map((stray, n) => ({
       name: `a store keeps a stray row before the denial of the gate ${n + 1}`,
       enters: [STRAY_ROW],
       build: (g: History): History => ({
@@ -4643,6 +4735,30 @@ export const withOldRows = {
         strayRow: stray,
       }),
     })),
+    {
+      // A denied client gate waits at the boundary pause beside the client's
+      // call; the boundary writes its denied result (decision, 2026-12-21,
+      // twenty-first round).
+      name: 'a store keeps the chat that denies the client gate beside a later client call',
+      enters: ['a store keeps the chat that answers the gate'],
+      build: (g: History): History => ({
+        ...g,
+        rounds: [answered],
+        ending: { ...g.ending, fails: false },
+        approval: {
+          decision: 'denied',
+          value: 'ran',
+          via: 'messages',
+          afterRound: false,
+          tool: 'client',
+          aside: 'client later',
+          clientRuns: true,
+        },
+        storedChat: true,
+        oldRows: false,
+        strayRow: 'none',
+      }),
+    },
     ...(['server', 'client'] as const).map((tool, n) => ({
       name: `an older store keeps the chat that denies the gate ${n + 1}`,
       enters: [OLD_ROWS],
@@ -4682,6 +4798,66 @@ export function harnessCallMessageId(plan: History): string | undefined {
   )
     return undefined
   return 'run-1-text-1'
+}
+
+/** The histories of the stream-end law: also a late snapshot after the
+ * run, and the stream end of a request that middleware ends, twice
+ * (decision, 2026-12-21, twenty-first round). */
+export const withStreamEnds = {
+  ...history$,
+  arbitrary: historyWithStreamEnds,
+  states: [
+    ...STATES.filter(
+      (state) => state !== CROWDED && !ONE_LAW_STATES.includes(state),
+    ),
+    LATE_SNAPSHOT,
+    REPLAYED_END,
+  ],
+  measured: [
+    CROWDED,
+    ...ONE_LAW_STATES.filter(
+      (state) => state !== LATE_SNAPSHOT && state !== REPLAYED_END,
+    ),
+  ],
+  constructed: [
+    ...history$.constructed.map((c) => ({
+      ...c,
+      build: (g: History): History => ({
+        ...c.build(g),
+        lateSnapshot: false,
+        replaysEnd: false,
+      }),
+    })),
+    {
+      name: 'a late snapshot after the run, then the stream ends',
+      enters: [LATE_SNAPSHOT],
+      build: (g: History): History => ({
+        ...g,
+        ending: { ...g.ending, fails: false },
+        lateSnapshot: true,
+      }),
+    },
+    {
+      name: 'the stream end of a request that middleware ends comes twice',
+      enters: [REPLAYED_END],
+      build: (g: History): History => ({
+        ...g,
+        rounds: [answered],
+        ending: { ...g.ending, fails: false },
+        stopsAfterResume: true,
+        replaysEnd: true,
+        approval: {
+          decision: 'approved',
+          value: 'ran',
+          via: 'resume',
+          afterRound: false,
+          tool: 'server',
+          aside: 'none',
+          clientRuns: true,
+        },
+      }),
+    },
+  ],
 }
 
 /** The histories of reload equals live: the crowded chat, and middleware
@@ -4733,6 +4909,9 @@ export const withStopAfterResume = {
         ['approved', 'server'],
         ['denied', 'server'],
         ['approved', 'client'],
+        // A denied client gate waits at the boundary pause beside the
+        // client's call (decision, 2026-12-21, twenty-first round).
+        ['denied', 'client'],
       ] as const
     ).map(([decision, tool], n) => ({
       name: `the client answers a call beside the gate later ${n + 1}`,

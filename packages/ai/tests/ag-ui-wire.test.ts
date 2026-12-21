@@ -1727,9 +1727,11 @@ describe('ordered assistant rows', () => {
       (candidate) => candidate.role === 'assistant',
     )
 
+    // One form for the parent's history: the card block, a blank line, then
+    // the message's own text.
     expect(assistants).toHaveLength(1)
     expect(assistants[0]?.content).toBe(
-      'Looking.Found it.\n\nresearcher:\nSquids have three hearts.',
+      'researcher:\nSquids have three hearts.\n\nLooking.Found it.',
     )
   })
 

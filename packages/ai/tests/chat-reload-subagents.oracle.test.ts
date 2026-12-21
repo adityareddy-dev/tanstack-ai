@@ -64,6 +64,7 @@ import type { AnyTextAdapter } from '../src/activities/chat/adapter'
 import { convertMessagesToModelMessages } from '../src/activities/chat/messages'
 import { StreamProcessor } from '../src/activities/chat/stream/processor'
 import { uiMessagesToWire } from '../src/utilities/ag-ui-wire'
+import { wireSubagentRunId } from '../src/utilities/subagent-wire'
 import { chatParamsFromRequestBody } from '../src/utilities/chat-params'
 import { EventType } from '../src/types'
 import type { ChatMiddleware } from '../src/activities/chat/middleware/types'
@@ -115,8 +116,18 @@ interface NativeRun {
   /** What the second message's request sends: the chat the client shows,
    * that chat on the AG-UI wire (as a server reads a request body), or, for
    * a server with a store, the stored thread (the first run's transcript,
-   * as onFinish gets it) and the user's message. */
-  againFrom?: 'chat' | 'wire' | 'stored'
+   * as onFinish gets it) and the user's message. With `stored parts` or
+   * `stored bare` or `stored empty`, the stored thread also keeps the
+   * children's wire rows after an older host row, as ai-persistence keeps
+   * them: a row with no metadata whose content is parts with text of its
+   * own, empty text, or no parts. */
+  againFrom?:
+    | 'chat'
+    | 'wire'
+    | 'stored'
+    | 'stored parts'
+    | 'stored bare'
+    | 'stored empty'
   /** A store keeps the routed run: the middleware has the routed persistence
    * hooks, which a test double records. Only the store law sets it. */
   stores?: boolean
@@ -193,6 +204,9 @@ const wideExclusiveFields = {
     'chat' as const,
     'wire' as const,
     'stored' as const,
+    'stored parts' as const,
+    'stored bare' as const,
+    'stored empty' as const,
   ),
   resumes: fc.boolean(),
 }
@@ -211,6 +225,9 @@ const wideHandoffFields = {
     'chat' as const,
     'wire' as const,
     'stored' as const,
+    'stored parts' as const,
+    'stored bare' as const,
+    'stored empty' as const,
   ),
   resumes: fc.constant(false),
 }
@@ -253,6 +270,9 @@ const nativeRunWide: fc.Arbitrary<NativeRun> = fc.oneof(
       'chat' as const,
       'wire' as const,
       'stored' as const,
+      'stored parts' as const,
+      'stored bare' as const,
+      'stored empty' as const,
     ),
     resumes: fc.constant(false),
   }),
@@ -335,6 +355,7 @@ const WIDE_STATES = [
   'the client approves a routed child, and the next request resumes the run',
   'the second message goes to the stored thread of a routed run',
   'the second message carries the chat on the AG-UI wire after a routed run',
+  "the second message goes to a stored thread with the children's rows and an older host row",
 ] as const
 
 function nativeStates(plan: NativeRun): Array<string> {
@@ -393,8 +414,21 @@ function nativeStates(plan: NativeRun): Array<string> {
     ...(asksAgain(plan) && plan.againFrom === 'wire' && plan.strategy !== 'tool'
       ? [WIDE_STATES[14]]
       : []),
+    ...(keepsChildRows(plan) ? [WIDE_STATES[15]] : []),
   ]
 }
+
+/** The second message goes to a stored thread that keeps the children's
+ * wire rows after an older host row. */
+const keepsChildRows = (plan: NativeRun) =>
+  asksAgain(plan) &&
+  (plan.againFrom === 'stored parts' ||
+    plan.againFrom === 'stored bare' ||
+    plan.againFrom === 'stored empty') &&
+  plan.strategy !== 'tool'
+
+/** The own text of an older host row. */
+const OLDER_HOST_TEXT = 'Older notes.'
 
 const nativeAnswer: NativeChild = {
   thinks: false,
@@ -721,6 +755,38 @@ const wideConstructed = [
       }),
     })),
   ),
+  ...(
+    [
+      ['exclusive', 'stored parts'],
+      ['exclusive', 'stored bare'],
+      ['exclusive', 'stored empty'],
+      ['handoff', 'stored parts'],
+    ] as const
+  ).map(([strategy, from]) => ({
+    // chat() folds the children's rows into the older host row, before its
+    // own text; a client that shows the cards drops the folded text.
+    name: `the user sends a second message to a ${strategy} run's stored thread with the children's rows (${from})`,
+    enters: [
+      strategy === 'exclusive' ? NATIVE_STATES[1] : NATIVE_STATES[0],
+      NATIVE_STATES[3],
+      WIDE_STATES[7],
+      WIDE_STATES[15],
+    ],
+    build: (g: NativeRun): NativeRun => ({
+      ...g,
+      strategy,
+      children: [nativeAnswer, { ...nativeAnswer, thinks: true }],
+      nested: false,
+      mainText: 'Main',
+      split: false,
+      mainWaits: false,
+      mainFails: false,
+      resumes: false,
+      echo: false,
+      again: true,
+      againFrom: from,
+    }),
+  })),
   {
     // The run fails after the other child finished.
     name: 'a routed child fails beside one that answers',
@@ -967,9 +1033,17 @@ const AGAIN = { id: 'main-again', cards: [] }
 
 function nativeModel(plan: NativeRun): NativeExpected {
   const expected = firstRunModel(plan)
-  return asksAgain(plan)
-    ? { ...expected, assistants: [...expected.assistants, AGAIN] }
-    : expected
+  if (!asksAgain(plan)) return expected
+  // An older host row's own text is no folded card text: it shows beside
+  // the cards when the host message shows them.
+  const host = `assistant:${runIdOf(plan)}`
+  const assistants =
+    keepsChildRows(plan) && plan.againFrom === 'stored parts'
+      ? expected.assistants.map((m) =>
+          m.id === host ? { ...m, text: OLDER_HOST_TEXT } : m,
+        )
+      : expected.assistants
+  return { ...expected, assistants: [...assistants, AGAIN] }
 }
 
 function firstRunModel(plan: NativeRun): NativeExpected {
@@ -1354,6 +1428,8 @@ async function nativeDriver(
       events: { onMessagesChange: (messages) => void (shown = messages) },
     })
     processor.addUserMessage('Go', 'u1')
+    // The client opens its placeholder for the answer, as useChat does.
+    processor.prepareAssistantMessage()
     const agents = plan.children.map((spec, i) =>
       i === 0 && plan.nested
         ? plan.nestsByTool
@@ -1442,6 +1518,8 @@ async function nativeDriver(
     let agentResults = 0
     let finishes = 0
     let transcript: Array<ModelMessage> = []
+    // The stored thread that the second request sends, with child rows.
+    let storedThread: Array<ModelMessage> | undefined
     // The router's calls in each request.
     const routerCalls = [0]
     const router = () => {
@@ -1539,24 +1617,56 @@ async function nativeDriver(
       if (asksAgain(plan)) {
         processor.addUserMessage('Again', 'u2')
         processor.prepareAssistantMessage()
+        const again = { id: 'u2', role: 'user' as const, content: 'Again' }
+        if (keepsChildRows(plan)) {
+          // The children's wire rows, after an older host row: no metadata,
+          // content that is parts with text of its own, or empty.
+          const childRows = uiMessagesToWire(processor.getMessages()).filter(
+            (message) => wireSubagentRunId(message) !== undefined,
+          )
+          const host = `assistant:${runIdOf(plan)}`
+          storedThread = [
+            ...transcript.flatMap(
+              (row): Array<ModelMessage> =>
+                row.id === host
+                  ? [
+                      {
+                        id: host,
+                        role: 'assistant',
+                        content:
+                          plan.againFrom === 'stored parts'
+                            ? [{ type: 'text', content: OLDER_HOST_TEXT }]
+                            : plan.againFrom === 'stored empty'
+                              ? []
+                              : '',
+                      },
+                      ...(childRows as Array<ModelMessage>),
+                    ]
+                  : [row],
+            ),
+            again,
+          ]
+        }
         for await (const chunk of chat({
           adapter: main,
           threadId: 'desk',
           runId: 'run-2',
           messages:
-            plan.againFrom === 'stored'
-              ? [...transcript, { id: 'u2', role: 'user', content: 'Again' }]
-              : plan.againFrom === 'wire'
-                ? (
-                    await chatParamsFromRequestBody({
-                      threadId: 'desk',
-                      runId: 'run-2',
-                      messages: uiMessagesToWire(processor.getMessages()),
-                      tools: [],
-                      context: [],
-                    })
-                  ).messages
-                : processor.getMessages(),
+            storedThread !== undefined
+              ? storedThread
+              : plan.againFrom === 'stored'
+                ? [...transcript, again]
+                : plan.againFrom === 'wire'
+                  ? (
+                      await chatParamsFromRequestBody({
+                        threadId: 'desk',
+                        runId: 'run-2',
+                        messages: uiMessagesToWire(processor.getMessages()),
+                        tools: [],
+                        context: [],
+                      })
+                    ).messages
+                  : processor.getMessages(),
           tools: [nativeApprove],
           subagents:
             plan.strategy === 'tool'
@@ -1612,6 +1722,18 @@ async function nativeDriver(
     } catch (error) {
       observe('history error', String(error))
     }
+    // The host row's history that a stored thread with the children's rows
+    // gives the model.
+    observe(
+      'history from stored thread',
+      storedThread === undefined
+        ? null
+        : assistantText(
+            convertMessagesToModelMessages(storedThread).filter(
+              (row) => row.id === `assistant:${runIdOf(plan)}`,
+            ),
+          ),
+    )
     const host = transcript.find((m) => m.id === `assistant:${runIdOf(plan)}`)
     observe(
       'stored host row',
@@ -1808,9 +1930,9 @@ oracleProperty<NativeRun, NativeExpected>({
   id: 'chat-reload/subagent-live-host',
   law: {
     statement:
-      "For every chat() run with native subagents, the live chat shows the children's cards on one assistant message: a routed run's host message has the id chat() sends (assistant:<runId>), a handoff puts the cards on main's answer, or keeps them on the host message when that answer is blank, and agent tool calls put each card on the message of its call, after the call and before the tool results; the run's own cards (no agent tool call) come before the message's own parts; the cards of a message are in the order their children started, and each card names the run that started it (parentRunId). This holds also when a routed child fails the run, when a child waits for an approval, when main waits for an approval after a handoff, and when a later model call starts a child. When main's blank answer fails after a handoff, the cards stay on that failed answer.",
+      "For every chat() run with native subagents, the live chat shows the children's cards on one assistant message: a routed run's host message has the id chat() sends (assistant:<runId>), a handoff puts the cards on main's answer, or keeps them on the host message when that answer is blank, and agent tool calls put each card on the message of its call, after the call and before the tool results; the run's own cards (no agent tool call) come before the message's own parts; the cards of a message are in the order their children started, and each card names the run that started it (parentRunId). This holds also when a routed child fails the run, when a child waits for an approval, when main waits for an approval after a handoff, and when a later model call starts a child. When main's blank answer fails after a handoff, the cards stay on that failed answer. A routed host message (assistant:<runId>) carries no model-call metadata (model, responseId, finishReason, source).",
     authority:
-      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-16: subagent A (handoff to main) is ONE message, the card on the parent's answer; subagent B (routed) uses the host id chat() sends; a blank handoff answer leaves the cards on the host row; a card started by a tool call sits before the tool results, in start order; live cards carry parentRunId. 2026-12-17: the subagent runs include interrupted runs and failing children; a handoff stays one message with the cards on main's answer also when main waits for an approval, because the reload must match the live chat. 2026-12-21 (nineteenth round, D7 confirmed): when main's blank answer fails after a handoff, the cards stay on that failed answer.",
+      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-16: subagent A (handoff to main) is ONE message, the card on the parent's answer; subagent B (routed) uses the host id chat() sends; a blank handoff answer leaves the cards on the host row; a card started by a tool call sits before the tool results, in start order; live cards carry parentRunId. 2026-12-17: the subagent runs include interrupted runs and failing children; a handoff stays one message with the cards on main's answer also when main waits for an approval, because the reload must match the live chat. 2026-12-21 (nineteenth round, D7 confirmed): when main's blank answer fails after a handoff, the cards stay on that failed answer. 2026-12-21 (twenty-first round): a routed host message carries no model-call metadata.",
     limits:
       'Runs as for one run per stream with subagents, also with a routed child that fails, agent tool calls one per model call, a child that waits for an approval beside the others, and main that waits for an approval after a handoff; no resumes. Children that tool calls start run at once, so the check reads their start order from the stream (SUBAGENT_STARTED), not from the plan.',
   },
@@ -1854,6 +1976,21 @@ oracleProperty<NativeRun, NativeExpected>({
       'the cards are not on the one message the decisions name',
     )
     if (shape) return shape
+    // A routed host message holds cards only: the parent made no model call
+    // for it, so it carries no model-call metadata. (A failed routed run
+    // marks it with stopReason 'error', as the stored host row.)
+    const host = live.find((m) => m.id === `assistant:${runIdOf(plan)}`)
+    const callFields = Object.keys(
+      (host?.metadata as { tanstack?: object } | undefined)?.tanstack ?? {},
+    ).filter((key) =>
+      ['model', 'responseId', 'finishReason', 'source'].includes(key),
+    )
+    if (callFields.length > 0)
+      return violation(
+        'live chat',
+        `the routed host message carries model-call metadata: ${callFields.join(', ')}`,
+        NATIVE_HOST,
+      )
     // The cards of a message are in the order their children started.
     const starts = (seen(observations, 'card starts')?.value ??
       []) as Array<string>
@@ -2789,9 +2926,9 @@ oracleProperty<NativeRun, NativeExpected>({
   id: 'chat-reload/subagent-history-text',
   law: {
     statement:
-      "For every chat() run with native subagents, the routed run's stored host row (assistant:<runId>, metadata.tanstack.runId) holds each routed child's text under the child's name, marked as folded card text (metadata.tanstack.subagentText), and the chat the client sends back, as UI messages or on the AG-UI wire, gives the parent's model history the same named text; a child that an agent tool call started reports through its tool result, so its text is no block of an assistant message, and the same holds for a grandchild that a routed child's agent tool call started: its text is in neither the stored row nor the parent's history. The text of a harness child that a child's own adapter passes through (a card inside the child's card) is in neither.",
+      "For every chat() run with native subagents, the routed run's stored host row (assistant:<runId>, metadata.tanstack.runId) holds each routed child's text under the child's name, marked as folded card text (metadata.tanstack.subagentText), and the chat the client sends back, as UI messages or on the AG-UI wire, gives the parent's model history the same named text, in one form: each card block, a blank line, then main's own text, so the wire gives the same history text as the UI messages; a child that an agent tool call started reports through its tool result, so its text is no block of an assistant message, and the same holds for a grandchild that a routed child's agent tool call started: its text is in neither the stored row nor the parent's history. The text of a harness child that a child's own adapter passes through (a card inside the child's card) is in neither.",
     authority:
-      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-16: only native subagent cards become text in the parent's stored row; harness cards stay cards. docs/tutorials/subagents-persisted.md: the parent assistant message is assistant: plus the run id, metadata.tanstack.runId is that id, and the saved text is each child's name and notes. A child that a tool call started reports through the tool result. 2026-12-21 (eighteenth round): a harness card in the chat that the client sends back. 2026-12-21 (twentieth round): a grandchild that a child starts with an agent tool call does not join the parent's history; it reports through the child's tool result; chat() marks the stored host row's text as folded card text (metadata.tanstack.subagentText; docs/protocol/metadata.md, Folded subagent text).",
+      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-16: only native subagent cards become text in the parent's stored row; harness cards stay cards. docs/tutorials/subagents-persisted.md: the parent assistant message is assistant: plus the run id, metadata.tanstack.runId is that id, and the saved text is each child's name and notes. A child that a tool call started reports through the tool result. 2026-12-21 (eighteenth round): a harness card in the chat that the client sends back. 2026-12-21 (twentieth round): a grandchild that a child starts with an agent tool call does not join the parent's history; it reports through the child's tool result; chat() marks the stored host row's text as folded card text (metadata.tanstack.subagentText; docs/protocol/metadata.md, Folded subagent text). 2026-12-21 (twenty-first round): one form for the parent's history on both paths (the card block, a blank line, then main's text), and the wire gives the same parent history text as the UI messages.",
     limits:
       "Same runs as one run per stream with subagents. A routed grandchild's block is checked by its own name only: the UI messages put it inside its parent child's block, the wire on the host message. Children of the adapter are checked by the harness-child law (UI messages only).",
   },
@@ -2856,6 +2993,16 @@ oracleProperty<NativeRun, NativeExpected>({
             ))
       if (verdict) return verdict
     }
+    // The wire gives the parent's history the same text as the UI messages:
+    // the card block, a blank line, then main's own text.
+    const uiText = String(seen(observations, 'history from ui messages')?.value)
+    const wireText = String(seen(observations, 'history from wire')?.value)
+    if (wireText !== uiText)
+      return violation(
+        'history from wire',
+        `the wire gives the parent's history ${JSON.stringify(wireText)}, the UI messages ${JSON.stringify(uiText)}`,
+        NATIVE_HISTORY,
+      )
     for (const checkpoint of [
       'history from ui messages',
       'history from wire',
@@ -2925,6 +3072,70 @@ oracleProperty<NativeRun, NativeExpected>({
         trace.map((o) =>
           o.checkpoint === 'history from ui messages'
             ? { ...o, value: `${String(o.value)}\n\n${HARNESS_TEXT}` }
+            : o,
+        ),
+    },
+  ],
+})
+
+const NATIVE_STORED_HISTORY =
+  "a stored thread with the children's rows gives the parent's history their text"
+
+oracleProperty<NativeRun, NativeExpected>({
+  id: 'chat-reload/subagent-stored-history',
+  law: {
+    statement:
+      "For every second request of a routed run that sends a stored thread keeping the children's wire rows after an older host row (no metadata; content parts with text of its own, or empty), as ai-persistence keeps them, the parent's model history holds each routed child's named text on that host row, before the row's own text.",
+    authority:
+      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-21 (twenty-first round): a stored-thread variant in the subagent oracle with the children's wire rows and an older host row (content parts, or no tanstack metadata), as ai-persistence keeps them; one form for the parent's history: the card block, a blank line, then the row's own text.",
+    limits:
+      "The second request of the second-message runs, whose router picks main alone. The children answer; the stored thread is the first run's transcript with the children's wire rows after the host row.",
+  },
+  owns: ['src/activities/chat/messages.ts#convertMessagesToModelMessages'],
+  ...nativeWideShared,
+  check: (plan, observations, expected) => {
+    const failed = nativeSetupFailure(
+      observations,
+      NATIVE_STORED_HISTORY,
+      expected,
+    )
+    if (failed) return failed
+    if (!keepsChildRows(plan)) return pass
+    const text = String(seen(observations, 'history from stored thread')?.value)
+    // A child that routes to its grandchild folds the grandchild's block
+    // under its own name.
+    const blocks = historyBlocks(plan)
+      .map((block, i) =>
+        i === 0 && routesToGrandchild(plan)
+          ? `${nativeName(0)}:\n${block}`
+          : block,
+      )
+      .join('\n\n')
+    // Children with blank text fold no block.
+    const owed =
+      plan.againFrom === 'stored parts'
+        ? [blocks, OLDER_HOST_TEXT].filter(Boolean).join('\n\n')
+        : blocks
+    return text === owed
+      ? pass
+      : violation(
+          'history from stored thread',
+          `the host row of the stored thread gives the history ${JSON.stringify(text)}, not ${JSON.stringify(owed)}`,
+          NATIVE_STORED_HISTORY,
+        )
+  },
+  calibrations: [
+    {
+      name: "the history loses a child's text",
+      law: NATIVE_STORED_HISTORY,
+      history: {
+        constructed:
+          "the user sends a second message to a exclusive run's stored thread with the children's rows (stored parts)",
+      },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === 'history from stored thread'
+            ? { ...o, value: OLDER_HOST_TEXT }
             : o,
         ),
     },

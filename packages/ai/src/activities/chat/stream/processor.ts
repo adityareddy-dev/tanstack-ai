@@ -288,13 +288,19 @@ function withApprovalAnswers(messages: Array<UIMessage>): Array<UIMessage> {
   }))
 }
 
+/** Whether a RUN_FINISHED or a message has the loop-stop mark. */
+function marksLoopStop(value: { metadata?: Record<string, unknown> | null }) {
+  return tanstackMetadata(value)?.loopStopped === true
+}
+
 /**
  * The host row id that chat() gave a message of routed cards: a routed
  * child's card has the router plan and names the run that started it. The
  * parent's answer can take the message over, under its own id.
  */
 function routedHostId(message: UIMessage): string | undefined {
-  for (const part of message.parts) {
+  // A caller can pass ModelMessage-shaped history, which has no parts.
+  for (const part of message.parts ?? []) {
     if (part.type !== 'subagent') continue
     const { parentRunId, metadata } = part.subagent
     if (parentRunId !== undefined && planOf(metadata) !== undefined)
@@ -1451,10 +1457,10 @@ export class StreamProcessor {
         this.pendingManualMessageId = preferredId
       }
       if (namingId !== undefined && this.cardOpenedIds.has(preferredId)) {
+        // The card opened the open placeholder, which takes this name.
         const named = freeMessageId(namingId, this.messages)
         this.renameMessage(preferredId, named)
-        if (this.pendingManualMessageId === preferredId)
-          this.pendingManualMessageId = named
+        this.pendingManualMessageId = named
         preferredId = named
       }
       const state = this.getMessageState(preferredId)
@@ -1720,12 +1726,15 @@ export class StreamProcessor {
         .messageId
     // A card that opens the call's message (a harness child that comes
     // before the call's own output) belongs to that call: the call's
-    // reasoning and tool calls join the message.
+    // reasoning and tool calls join the message. Only the open placeholder
+    // takes the call's name: a message that the server named keeps its id.
     if (
       !caller &&
       chunk.parentMessageId === undefined &&
-      this.messages.find((message) => message.id === messageId)?.parts
-        .length === 0
+      messageId === this.pendingManualMessageId &&
+      !this.messages.some(
+        (message) => message.id === messageId && message.parts.length > 0,
+      )
     ) {
       this.cardOpenedIds.add(messageId)
       this.mergeMessageMetadata(messageId, undefined)
@@ -3190,7 +3199,7 @@ export class StreamProcessor {
     // message of the transcript it stores, so the chat marks that one too.
     if (ids.size === 0 && loopStopped === true) {
       const last = this.messages.findLast((m) => m.role === 'assistant')
-      if (last && tanstackMetadata(last)?.loopStopped !== true) {
+      if (last && !marksLoopStop(last)) {
         this.messages = this.messages.map((message) =>
           message === last
             ? withTanstackMetadata(message, { loopStopped: true })
@@ -3219,7 +3228,7 @@ export class StreamProcessor {
       const isIntermediateToolTurn =
         this.finishReason === 'tool_calls' &&
         chunk.outcome?.type !== 'interrupt' &&
-        tanstackMetadata(chunk)?.loopStopped !== true
+        !marksLoopStop(chunk)
       if (isIntermediateToolTurn) {
         // The next model call is a new assistant message. Leave this
         // call's messages closed so its reasoning cannot land here.
@@ -4216,7 +4225,6 @@ export class StreamProcessor {
     this.activeMessageIds.clear()
     this.activeRuns.clear()
     this.toolTurnRunId = undefined
-    this.cardOpenedIds.clear()
     this.toolCallToMessage.clear()
     this.structuredMessageIds.clear()
     this.structuredOutputUpdateBatches.clear()

@@ -722,6 +722,26 @@ describe('StreamProcessor routed subagent host', () => {
     ])
   })
 
+  it('keeps the id the server gave a text message that a harness card joins before its text', () => {
+    const processor = new StreamProcessor()
+    processor.processChunk(ev.runStarted('run-1'))
+    // The server names the call's message; the adapter passes its child
+    // through before the first text.
+    processor.processChunk(ev.textStart('text-1'))
+    processor.processChunk(started())
+    processor.processChunk(finished())
+    processor.processChunk({
+      ...ev.toolStart('ask-0', 'ask'),
+      parentMessageId: 'text-1',
+    })
+    processor.processChunk(ev.toolEnd('ask-0', 'ask'))
+
+    // Only the open placeholder takes the name of the call's first event.
+    expect(assistants(processor)).toEqual([
+      { id: 'text-1', parts: ['subagent', 'tool-call'] },
+    ])
+  })
+
   it('keeps the run open for a snapshot that comes between tool turns', () => {
     const processor = new StreamProcessor()
     processor.processChunk(ev.runStarted('run-7'))

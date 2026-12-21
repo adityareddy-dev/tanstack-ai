@@ -63,6 +63,7 @@ import {
   withCrowdedChat,
 } from './chat-reload.oracle-model'
 import type { Chat, Expected, History } from './chat-reload.oracle-model'
+import { REDACTED_THINKING_ID_PREFIX } from '../src/utilities/reasoning-encrypted-value'
 
 const ODD_ROWS = "every stored row's content shows in the reload"
 
@@ -364,18 +365,21 @@ oracleProperty<History, Expected>({
   id: 'chat-reload/message-ids',
   law: {
     statement:
-      'For every reload of a stored transcript, every message has an id, no two messages share one, and a second reload gives the same ids in the same order. The id format is not promised.',
+      'For every reload of a stored transcript, every message has an id, no two messages share one, and a second reload gives the same ids in the same order. The id format is not promised, with one rule: a message that a redacted thinking block opens takes the block id without its redacted_thinking- prefix, live and stored, so no message id keeps that prefix.',
     authority:
-      'Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-15: for every reload, every message id is unique and is stable across a second reload; no format promise. The domain includes transcripts chat() did not write (decision, 2026-12-15).',
+      'Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-15: for every reload, every message id is unique and is stable across a second reload; no format promise. The domain includes transcripts chat() did not write (decision, 2026-12-15). 2026-12-21 (twenty-first round): a message that a redacted thinking block opens takes the block id without the redacted_thinking- prefix, live and stored.',
     limits:
       'The stored junk reload has no second reload. The odd shapes are made from transcripts chat() stored.',
   },
   owns: [
     'src/activities/chat/messages.ts#modelMessagesToUIMessages',
     'src/activities/chat/messages.ts#convertMessagesToModelMessages',
+    // The name of a message that no text or tool-call parent names.
+    'src/activities/chat/messages.ts#freeMessageId',
   ],
   ...reading(
     'run errors',
+    'live chat',
     'reload chat',
     'reload twice',
     'odd reload chat',
@@ -388,6 +392,18 @@ oracleProperty<History, Expected>({
     const failed = setupFailure(observations, IDS, expected)
     if (failed) return failed
     if (lastCallFails(plan)) return pass
+    // A message that a redacted block opens drops the block id's prefix.
+    for (const checkpoint of ['live chat', 'reload chat']) {
+      const prefixed = (
+        (seen(observations, checkpoint)?.value ?? []) as Chat
+      ).find((m) => m.id.startsWith(REDACTED_THINKING_ID_PREFIX))
+      if (prefixed)
+        return violation(
+          checkpoint,
+          `message ${prefixed.id} keeps the prefix of a redacted block id`,
+          IDS,
+        )
+    }
     for (const [once, twice] of ID_PAIRS) {
       const messages = seen(observations, once)?.value as Chat | undefined
       if (!messages) continue

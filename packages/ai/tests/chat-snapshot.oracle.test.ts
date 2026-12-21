@@ -1140,6 +1140,9 @@ const FOLDED_TEXT = 'helper:\nNotes.'
 /** The id chat() gives a routed run's host message. */
 const HOST_ID = 'assistant:run-1'
 
+/** The own metadata of the row an earlier snapshot showed. */
+const EARLIER_METADATA = { app: { source: 'live' } }
+
 /** A snapshot row that holds folded card text (metadata.tanstack.subagentText). */
 interface FoldedHistory {
   /** The row's own metadata. */
@@ -1221,11 +1224,12 @@ function foldedModel(plan: FoldedHistory): FoldedExpected {
       : plan.shape === 'joined'
         ? [`Main\n\n${FOLDED_TEXT}`]
         : [...ownText(plan), FOLDED_TEXT]
-  // A row with no own metadata over a live message is the open question of
-  // the snapshot path; it is not judged.
-  const judgesMetadata = !(plan.live !== 'none' && plan.own === 'none')
-  const own = ownMetadata({ form: 'parts', slots: [], own: plan.own })
-  return { texts, ...(own && { metadata: own }), judgesMetadata }
+  // A row with no own metadata keeps what the live message had: the
+  // earlier row's metadata (a routed card's message has none).
+  const own =
+    ownMetadata({ form: 'parts', slots: [], own: plan.own }) ??
+    (plan.live === 'row' ? EARLIER_METADATA : undefined)
+  return { texts, ...(own && { metadata: own }), judgesMetadata: true }
 }
 
 function foldedRow(plan: FoldedHistory): WireMessage {
@@ -1290,7 +1294,7 @@ function foldedDriver(
             id: HOST_ID,
             role: 'assistant',
             content: 'Earlier',
-            metadata: { app: { source: 'live' } },
+            metadata: EARLIER_METADATA,
           },
         ],
       })
@@ -1352,11 +1356,11 @@ oracleProperty<FoldedHistory, FoldedExpected>({
   id: 'chat-snapshot/folded-text',
   law: {
     statement:
-      "For every MESSAGES_SNAPSHOT row that holds text chat() folded from subagent cards (metadata.tanstack.subagentText), the live message loses that text when it still shows its cards, and keeps it otherwise; the rest of the row's text stays, and the message keeps the row's own metadata.",
+      "For every MESSAGES_SNAPSHOT row that holds text chat() folded from subagent cards (metadata.tanstack.subagentText), the live message loses that text when it still shows its cards, and keeps it otherwise; the rest of the row's text stays, and the message keeps the row's own metadata; a row with no own metadata keeps the metadata of the live message with its id.",
     authority:
-      "docs/protocol/metadata.md, Folded subagent text: metadata.tanstack.subagentText lists the text that came from subagent cards, for the model; in a MESSAGES_SNAPSHOT, the client removes that text from a message that still shows its cards. Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-21 (eighteenth round, D2): chat() marks text that came from folded subagent cards in snapshot rows, and the processor keeps the live cards there instead; D6: a snapshot row's own metadata shows on the live message.",
+      "docs/protocol/metadata.md, Folded subagent text: metadata.tanstack.subagentText lists the text that came from subagent cards, for the model; in a MESSAGES_SNAPSHOT, the client removes that text from a message that still shows its cards. Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-21 (eighteenth round, D2): chat() marks text that came from folded subagent cards in snapshot rows, and the processor keeps the live cards there instead; D6: a snapshot row's own metadata shows on the live message. 2026-12-21 (twenty-first round): a snapshot row with no metadata over a live message that has metadata keeps the live metadata; stream-processor.test.ts, test 'snapshot that omits user metadata keeps in-memory user metadata'.",
     limits:
-      'One routed card, which a run of the same processor showed before the snapshot, or one row of an earlier snapshot with the same id. Whether the live message keeps the mark itself is not judged. A row with no own metadata over a live message is not judged for metadata: whether it keeps the live metadata is an open question.',
+      'One routed card, which a run of the same processor showed before the snapshot, or one row of an earlier snapshot with the same id. Whether the live message keeps the mark itself is not judged.',
   },
   owns: [
     'src/activities/chat/stream/processor.ts#withoutCardText',
@@ -1386,6 +1390,16 @@ oracleProperty<FoldedHistory, FoldedExpected>({
           own: 'both',
           live: 'row',
           shape: 'joined',
+        }),
+      },
+      {
+        // A row with no own metadata keeps the earlier row's metadata.
+        name: 'a folded row with no own metadata over an earlier row',
+        enters: [FOLDED_STATES[2], FOLDED_STATES[3], FOLDED_STATES[9]],
+        build: (): FoldedHistory => ({
+          own: 'none',
+          live: 'row',
+          shape: 'alone',
         }),
       },
       {

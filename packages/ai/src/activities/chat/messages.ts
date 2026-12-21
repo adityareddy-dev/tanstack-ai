@@ -263,27 +263,35 @@ export function convertMessagesToModelMessages(
     }
     // ponytail: the added text makes a `blockOrder` map on the host invalid,
     // so readers use the default order for that one message.
-    const added =
-      typeof host.content === 'string' && host.content !== ''
-        ? `\n\n${block}`
-        : block
+    const { content, folded } = withFoldedText(host.content, block)
     converted[index] = withTanstackMetadata(
+      { ...host, content },
       {
-        ...host,
-        content:
-          typeof host.content === 'string' && host.content !== ''
-            ? `${host.content}${added}`
-            : Array.isArray(host.content)
-              ? [...host.content, { type: 'text' as const, content: block }]
-              : block,
-      },
-      {
-        // For content that is no text, `added` is the block itself.
-        subagentText: [...(tanstackMetadata(host)?.subagentText ?? []), added],
+        subagentText: [...(tanstackMetadata(host)?.subagentText ?? []), folded],
       },
     )
   }
   return converted
+}
+
+/**
+ * A row's content with the text folded from subagent cards first, then a
+ * blank line, then the content the row has of its own. The folded text keeps
+ * the line break, so a client that shows the cards drops both
+ * (metadata.tanstack.subagentText).
+ */
+function withFoldedText(content: ModelMessage['content'], block: string) {
+  const ownText = typeof content === 'string' && content !== ''
+  const ownParts = Array.isArray(content) && content.length > 0
+  const folded = ownText || ownParts ? `${block}\n\n` : block
+  return {
+    folded,
+    content: Array.isArray(content)
+      ? [{ type: 'text' as const, content: folded }, ...content]
+      : ownText
+        ? `${folded}${content}`
+        : folded,
+  }
 }
 
 function convertOwnMessages(
@@ -809,12 +817,12 @@ interface AssistantSegment {
   }>
   /** The blocks of this segment in parts order, for the order map. */
   order: Array<BlockOrderEntry>
-  /** The text that came from folded subagent cards. */
-  cardText: Array<string>
+  /** The blocks of the subagent cards folded into this segment. */
+  cards: Array<string>
 }
 
 function createSegment(): AssistantSegment {
-  return { contentParts: [], toolCalls: [], order: [], cardText: [] }
+  return { contentParts: [], toolCalls: [], order: [], cards: [] }
 }
 
 function isToolCallIncluded(part: ToolCallPart): boolean {
@@ -860,11 +868,19 @@ function buildAssistantMessages(uiMessage: UIMessage): Array<ModelMessage> {
   }
 
   function flushSegment(force = false): void {
-    const content = collapseContentParts(current.contentParts)
+    const own = collapseContentParts(current.contentParts)
+    // The card blocks come first, as on the AG-UI wire.
+    const cards =
+      current.cards.length > 0
+        ? withFoldedText(own, current.cards.join('\n\n'))
+        : undefined
+    const content = cards ? cards.content : own
     const hasContent = content !== null
     const hasToolCalls = current.toolCalls.length > 0
     const hasThinking = pendingThinking.length > 0
-    // A map can only point into string content.
+    // A map can only point into string content. It covers the segment's own
+    // blocks: a reader of a row with folded card text finds that it does not
+    // fit and uses the default order, as for the wire.
     const blockOrder = Array.isArray(content)
       ? undefined
       : buildBlockOrder(current.order)
@@ -882,8 +898,8 @@ function buildAssistantMessages(uiMessage: UIMessage): Array<ModelMessage> {
         ...(blockOrder && { blockOrder }),
       }
       messageList.push(
-        current.cardText.length > 0
-          ? withTanstackMetadata(row, { subagentText: current.cardText })
+        cards
+          ? withTanstackMetadata(row, { subagentText: [cards.folded] })
           : row,
       )
       pendingThinking = []
@@ -1002,13 +1018,7 @@ function buildAssistantMessages(uiMessage: UIMessage): Array<ModelMessage> {
           !isAdapterChild(part.subagent.metadata)
             ? subagentHistoryText(part)
             : ''
-        if (block !== '') {
-          const prefix = current.contentParts.length > 0 ? '\n\n' : ''
-          const text = `${prefix}${block}`
-          current.contentParts.push({ type: 'text', content: text })
-          current.order.push({ type: 'text', text })
-          current.cardText.push(text)
-        }
+        if (block !== '') current.cards.push(block)
         break
       }
 

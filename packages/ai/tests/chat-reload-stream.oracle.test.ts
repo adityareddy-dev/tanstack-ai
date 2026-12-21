@@ -79,7 +79,9 @@ import {
   serverCallId,
   setupFailure,
   uiPartsOf,
+  joinsLate,
   withHarnessFirst,
+  withStreamEnds,
 } from './chat-reload.oracle-model'
 import type { Chat, Expected, History } from './chat-reload.oracle-model'
 
@@ -467,9 +469,9 @@ oracleProperty<History, Expected>({
   id: 'chat-reload/stream-end',
   law: {
     statement:
-      'For every chat() run, failed or not, StreamProcessor fires onMessagesChange only when the messages changed, and fires onStreamEnd exactly once with the last assistant message the chat shows whenever it shows one, never with a dropped one; it does not fire only when the chat shows no assistant message.',
+      'For every chat() run, failed or not, StreamProcessor fires onMessagesChange only when the messages changed, and fires onStreamEnd exactly once with the last assistant message the chat shows whenever it shows one, never with a dropped one; it does not fire only when the chat shows no assistant message. This holds also when the client gets the stream end of a request that middleware ended after its resumed tools a second time (a replay after a reconnect). A late snapshot that comes after the run with no run open starts a stream of its own: its stream end fires onStreamEnd once more, with the last assistant message the snapshot shows.',
     authority:
-      'Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-16: onMessagesChange fires only when the messages changed; onStreamEnd fires exactly once with the last shown assistant message whenever one exists, and does not fire only when none is shown.',
+      'Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-16: onMessagesChange fires only when the messages changed; onStreamEnd fires exactly once with the last shown assistant message whenever one exists, and does not fire only when none is shown. 2026-12-21 (twenty-first round): a history where the same loop-stopped RUN_FINISHED reaches the processor twice, judged by this law; a history where a run ends, a late snapshot comes, and then the stream ends.',
     limits: [
       'Only the last model call of a run fails in these histories.',
       CROWDED_CHAT_LIMIT,
@@ -477,9 +479,12 @@ oracleProperty<History, Expected>({
   },
   owns: [
     'src/activities/chat/stream/processor.ts#StreamProcessor.finalizeStream',
+    // The loop-stop mark of a RUN_FINISHED marks a message once.
+    'src/activities/chat/stream/processor.ts#StreamProcessor.handleRunFinishedEvent',
   ],
   ...reading('run errors', 'unchanged changes', 'live chat', 'stream ends'),
-  check: (_plan, observations, expected) => {
+  histories: withStreamEnds,
+  check: (plan, observations, expected) => {
     const failed = setupFailure(observations, STREAM_END, expected)
     if (failed) return failed
     const unchanged = seen(observations, 'unchanged changes')?.value
@@ -495,14 +500,16 @@ oracleProperty<History, Expected>({
       lastShown: string | undefined
     }>
     // Exactly once with the last assistant message the chat shows, both when
-    // it fires and at the end; never when the chat shows none.
+    // it fires and at the end; never when the chat shows none. A late
+    // snapshot's stream reports once more.
     const last = live.findLast((m) => m.role === 'assistant')?.id
+    const once = last === undefined ? [] : [{ id: last, lastShown: last }]
     return (
       differs(
         'stream ends',
         STREAM_END,
         ends,
-        last === undefined ? [] : [{ id: last, lastShown: last }],
+        joinsLate(plan) ? [...once, ...once] : once,
         'onStreamEnd did not fire once with the last shown assistant message',
       ) ?? pass
     )
