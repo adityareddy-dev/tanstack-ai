@@ -317,8 +317,9 @@ const CHILD_USAGE = Symbol('tanstack.ai.childUsage')
 /**
  * Main does not answer a routed turn: the run only finishes, through the
  * middleware `onStart` and `onFinish`, as a run with a model answer does.
+ * The options of such a run are in this set, so the mark is no option.
  */
-const FINISH_ONLY = Symbol('tanstack.ai.finishOnly')
+const FINISH_ONLY_RUNS = new WeakSet<object>()
 
 /**
  * A durable resume check that `withPersistence` leaves on the init config.
@@ -1038,6 +1039,8 @@ interface TextEngineConfig<
   params: TParams
   middleware?: Array<AnyChatMiddleware>
   context?: TContext
+  /** Main does not answer: the run only finishes, through the middleware. */
+  finishOnly?: boolean
   /**
    * If set, after the agent loop finishes the engine runs a
    * structured-output finalization step through the same middleware
@@ -1480,8 +1483,7 @@ class TextEngine<
     this.runIdOverride = config.params.runId
     this.parentRunIdOverride = config.params.parentRunId
     this.subagentRunIdOverride = config.params.subagentRunId
-    this.earlyTermination =
-      (config.params as { [FINISH_ONLY]?: boolean })[FINISH_ONLY] === true
+    this.earlyTermination = config.finishOnly === true
 
     // Initialize middleware — devtools first. Spec stripping for the AG-UI
     // wire happens in toServerSentEventsStream, so in-process chat()
@@ -1996,8 +1998,8 @@ class TextEngine<
         !this.loopStoppedFinishSent &&
         !this.isCancelled()
       ) {
+        // addTerminalAssistantMessages marks the stopped run's last row.
         if (!this.finalizationOwnsLifecycle()) {
-          this.markLoopStoppedMessage()
           yield* this.pipeThroughMiddleware(
             withTanstackMetadata(this.createSyntheticFinishedEvent(), {
               loopStopped: true,
@@ -2625,7 +2627,6 @@ class TextEngine<
    * (withSandbox does).
    */
   private async *startRun(raw: AdapterYieldChunk) {
-    if (this.hasPublicRunStarted) return
     if (isStoredReplayChunk(raw)) {
       this.hasPublicRunStarted = true
       return
@@ -3516,8 +3517,8 @@ class TextEngine<
       // Native combined structured output sends it after its harvest, and
       // drops it when the harvest fails.
       if (!continues) {
+        // addTerminalAssistantMessages marks the stopped run's last row.
         this.loopStopped = true
-        if (!this.finalizationOwnsLifecycle()) this.markLoopStoppedMessage()
         this.deferredToolCallRunFinishedChunks =
           this.deferredToolCallRunFinishedChunks.map((chunk) =>
             chunk.type === EventType.RUN_FINISHED
@@ -4191,6 +4192,16 @@ class TextEngine<
     const clientToolResults = new Map<string, any>()
 
     for (const message of originalMessages) {
+      // A marked reply row that a store or an older client sends with no
+      // resume entry is the user's answer. A tool-call part's answer wins.
+      const replyId =
+        message.role === 'tool' && typeof message.toolCallId === 'string'
+          ? `approval_${message.toolCallId}`
+          : undefined
+      if (replyId !== undefined && !approvals.has(replyId)) {
+        if (isApprovalReply(message)) approvals.set(replyId, true)
+        else if (isDenialReply(message)) approvals.set(replyId, false)
+      }
       // Check for UIMessage format (parts array) - extract client tool results and approvals
       if (message.role === 'assistant' && message.parts) {
         for (const part of message.parts) {
@@ -4234,11 +4245,12 @@ class TextEngine<
       // Check for ModelMessage format (role: 'tool' messages contain tool results)
       // This handles results sent back from the client after executing client-side tools
       if (message.role === 'tool' && message.toolCallId) {
-        // Skip approval replies. They are NOT real client tool results:
-        // uiMessageToModelMessages writes them for approved-but-not-yet-executed
-        // tools. Treating them as results would prevent the server from
-        // requesting actual client-side execution after approval (#225).
-        if (isApprovalReply(message)) continue
+        // Skip approval and denial replies. They are NOT real client tool
+        // results: uiMessageToModelMessages writes them for answered tools
+        // that have not run. Treating them as results would prevent the
+        // server from requesting actual client-side execution after approval
+        // (#225), and would run a denied call.
+        if (isApprovalReply(message) || isDenialReply(message)) continue
         // Parse content back to original output (was stringified by
         // uiMessageToModelMessages). Multimodal results carry an
         // Array<ContentPart> directly — pass it through without parsing.
@@ -7429,6 +7441,7 @@ async function* runChatEngine(
       >,
       middleware,
       context,
+      finishOnly: FINISH_ONLY_RUNS.has(options),
     },
     logger,
   )
@@ -7919,27 +7932,18 @@ async function* runRoutedSubagents(
       handoffToMain: true,
       usage: sink.total,
     })
-    yield* continueRun(
-      runChatEngine(
-        {
-          ...options,
-          runId,
-          resume: undefined,
-          // A resume keeps the host row of the run that started the children.
-          messages: [
-            ...turnMessages,
-            hostRow(
-              turn ? (parentRunId ?? runId) : runId,
-              namedTexts.join('\n\n'),
-            ),
-          ],
-          // A spread, as for CHILD_USAGE: the key is not a public option.
-          ...{ [FINISH_ONLY]: true },
-        },
-        engineRef,
-      ),
-      sink,
-    )
+    const finishOnly = {
+      ...options,
+      runId,
+      resume: undefined,
+      // A resume keeps the host row of the run that started the children.
+      messages: [
+        ...turnMessages,
+        hostRow(turn ? (parentRunId ?? runId) : runId, namedTexts.join('\n\n')),
+      ],
+    }
+    FINISH_ONLY_RUNS.add(finishOnly)
+    yield* continueRun(runChatEngine(finishOnly, engineRef), sink)
   } catch (error) {
     await subagentPersistence?.abort({ threadId, runId, error })
     throw error

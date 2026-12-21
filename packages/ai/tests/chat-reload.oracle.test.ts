@@ -77,7 +77,7 @@ import {
   reading,
   seen,
   setupFailure,
-  withCrowdedChat,
+  withStopAfterResume,
 } from './chat-reload.oracle-model'
 import type { Chat, Expected, History } from './chat-reload.oracle-model'
 
@@ -116,6 +116,8 @@ function withoutLiveOnlyHints(messages: Chat): unknown {
       delete part.createdAt
       if (part.type === 'tool-call') prune(part, ['model', 'index'])
       if (part.type === 'tool-result') prune(part, ['state'])
+      // A store names its tool rows; the live chat never does.
+      if (part.type === 'tool-result') delete part.id
     }
   }
   return copy
@@ -262,7 +264,7 @@ oracleProperty<History, Expected>({
     authority:
       'ModelMessage.id: "a hydrated message keeps the same identity as its live stream" (docs/reference/interfaces/ModelMessage.md). Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-11-12: the whole message survives the reload; the listed metadata hints are live-only. 2026-11-13: ThinkingPart has no stepId. 2026-12-15: the domain includes multimodal user content, ContentPart[] tool results, ui-resource emissions and structured-output (outputSchema) endings, and JSON-stored transcripts; message parts are the source of truth, so metadata.tanstack.uiResources and .structuredOutput do not stay on a message once they are parts. 2026-12-17: the stored tool row keeps the answer the user gave, and the reload rebuilds the live approval record, for approvals, cancelled resumes and results of calls from a prior run; the domain includes server-authoritative threads, where a request sends the stored transcript (ModelMessages from the server store) as its messages.',
     limits:
-      'The transcript goes in process or as JSON, not over the HTTP wire. A run whose last model call fails stores no transcript (chat() calls onError, not onFinish), so the reload laws judge runs that finish. No native subagents (their own oracle) or failed structured outputs. An approval is one gate call (a server or client tool, alone or beside a client or server call) asked before the plan and answered in the later requests. A request that sends the stored transcript carries the answers in resume entries; stored reply rows sent with no resume entry (an older client against a server-authoritative store) are not generated.',
+      'The transcript goes in process or as JSON, not over the HTTP wire. A run whose last model call fails stores no transcript (chat() calls onError, not onFinish), so the reload laws judge runs that finish. No native subagents (their own oracle) or failed structured outputs. An approval is one gate call (a server or client tool, alone or beside a client or server call) asked before the plan and answered in the later requests. A request that sends the stored transcript carries the answers in resume entries, or, for a store that keeps the chat of the client, as marked reply rows with no resume entry (decision, 2026-12-21).',
   },
   owns: [
     'src/activities/chat/messages.ts#modelMessagesToUIMessages',
@@ -292,7 +294,7 @@ oracleProperty<History, Expected>({
     'json reload chat',
   ),
   // The crowded chat is a boundary of message naming.
-  histories: withCrowdedChat,
+  histories: withStopAfterResume,
   check: (plan, observations, expected) => {
     const failed = setupFailure(observations, RELOAD_EQUALS_LIVE, expected)
     if (failed) return failed

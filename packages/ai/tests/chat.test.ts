@@ -22,6 +22,7 @@ import {
   serverTool,
 } from './test-utils'
 import { tanstackMetadata } from '../src/utilities/merge-metadata'
+import { approvalReplyContent } from '../src/utilities/tool-result'
 import {
   asStoredReplay,
   isStoredReplayChunk,
@@ -3732,13 +3733,15 @@ describe('chat()', () => {
   describe('a request that sends the stored thread', () => {
     /**
      * Resume a run from the thread a server stored when the run asked about
-     * these calls, with the client's answers only in `resume`. Returns the
-     * stream and the tool rows the run stores (onFinish's ctx.messages).
+     * these calls, with the client's answers in `resume` or in the stored
+     * `rows`. Returns the stream and the tool rows the run stores
+     * (onFinish's ctx.messages).
      */
     async function resumeStoredThread(options: {
       calls: Array<{ id: string; name: string }>
       tools: Array<Tool>
-      resume: Array<RunAgentResumeItem>
+      resume?: Array<RunAgentResumeItem>
+      rows?: Array<ModelMessage>
     }) {
       const stored: Array<ModelMessage> = []
       const { adapter } = createMockAdapter({
@@ -3763,9 +3766,10 @@ describe('chat()', () => {
                 function: { name, arguments: '{}' },
               })),
             },
+            ...(options.rows ?? []),
           ],
           tools: options.tools,
-          resume: options.resume,
+          ...(options.resume && { resume: options.resume }),
           middleware: [
             {
               name: 'store-thread',
@@ -3846,6 +3850,53 @@ describe('chat()', () => {
           c.type === EventType.TOOL_CALL_RESULT ? [c.toolCallId] : [],
         ),
       ).toEqual(['call_ask', 'call_gate'])
+    })
+
+    /** The denial reply row a store keeps from an older client's chat. */
+    const deniedRow = (toolCallId: string): ModelMessage => ({
+      role: 'tool',
+      toolCallId,
+      content: approvalReplyContent(false),
+      metadata: { tanstack: { toolResultOutcome: 'denied' } },
+    })
+
+    it('reads a denial row that comes with no resume entry as the answer', async () => {
+      const { chunks } = await resumeStoredThread({
+        calls: [{ id: 'call_gate', name: 'guarded' }],
+        tools: [{ ...serverTool('guarded', () => 'ran'), needsApproval: true }],
+        rows: [deniedRow('call_gate')],
+      })
+
+      const result = chunks.find(
+        (c) =>
+          c.type === EventType.TOOL_CALL_RESULT && c.toolCallId === 'call_gate',
+      )
+      expect(tanstackMetadata(result)).toMatchObject({
+        toolResultOutcome: 'denied',
+      })
+      expect(
+        chunks.some(
+          (c) =>
+            c.type === EventType.RUN_FINISHED &&
+            c.outcome?.type === 'interrupt',
+        ),
+      ).toBe(false)
+    })
+
+    it('does not take the denial row of a client gate as its result', async () => {
+      const { chunks } = await resumeStoredThread({
+        calls: [{ id: 'call_ask', name: 'askUser' }],
+        tools: [clientTool('askUser', { needsApproval: true })],
+        rows: [deniedRow('call_ask')],
+      })
+
+      const result = chunks.find(
+        (c) =>
+          c.type === EventType.TOOL_CALL_RESULT && c.toolCallId === 'call_ask',
+      )
+      expect(tanstackMetadata(result)).toMatchObject({
+        toolResultOutcome: 'denied',
+      })
     })
 
     it('sends RUN_STARTED before the results of the calls it answers', async () => {

@@ -6,6 +6,7 @@ import {
   uiMessageToModelMessages,
 } from '../src/activities/chat/messages'
 import type { ModelMessage, UIMessage } from '../src/types'
+import { uiMessagesToWire } from '../src/utilities/ag-ui-wire'
 
 describe('convertMessagesToModelMessages — AG-UI dedup pre-pass', () => {
   it('drops fan-out tool message when an anchor UIMessage already represents the tool result', () => {
@@ -435,6 +436,14 @@ describe('convertMessagesToModelMessages: subagent cards', () => {
     )
   })
 
+  it('marks the text it folds from a card on the row', () => {
+    const [row] = convertMessagesToModelMessages([card()])
+
+    expect(row?.metadata?.tanstack?.subagentText).toEqual([
+      'helper:\nChild says hi.',
+    ])
+  })
+
   it("keeps an adapter child's text out of the parent's message", () => {
     expect(
       JSON.stringify(
@@ -443,5 +452,55 @@ describe('convertMessagesToModelMessages: subagent cards', () => {
         ]),
       ),
     ).not.toContain('Child says hi.')
+  })
+
+  it("keeps a nested adapter child's text out on the AG-UI wire too", () => {
+    // A native child whose own adapter passed a child run through.
+    const chat: Array<UIMessage> = [
+      {
+        id: 'a1',
+        role: 'assistant',
+        parts: [
+          {
+            type: 'subagent',
+            subagent: {
+              id: 'sa-1',
+              name: 'helper',
+              status: 'finished',
+              messages: [
+                {
+                  id: 'c1',
+                  role: 'assistant',
+                  parts: [
+                    {
+                      type: 'subagent',
+                      subagent: {
+                        id: 'sa-2',
+                        name: 'harness',
+                        status: 'finished',
+                        metadata: { tanstack: { adapterChild: true } },
+                        messages: [
+                          {
+                            id: 'h1',
+                            role: 'assistant',
+                            parts: [{ type: 'text', content: 'Harness note.' }],
+                          },
+                        ],
+                      },
+                    },
+                    { type: 'text', content: 'Child says hi.' },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ]
+    const wire = uiMessagesToWire(chat) as Array<UIMessage | ModelMessage>
+
+    expect(convertMessagesToModelMessages(wire)[0]?.content).toBe(
+      'helper:\nChild says hi.',
+    )
   })
 })

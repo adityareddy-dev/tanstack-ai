@@ -261,15 +261,27 @@ export function convertMessagesToModelMessages(
     }
     // ponytail: the added text makes a `blockOrder` map on the host invalid,
     // so readers use the default order for that one message.
-    converted[index] = {
-      ...host,
-      content:
-        typeof host.content === 'string' && host.content !== ''
-          ? `${host.content}\n\n${block}`
-          : Array.isArray(host.content)
-            ? [...host.content, { type: 'text', content: block }]
-            : block,
-    }
+    const added =
+      typeof host.content === 'string' && host.content !== ''
+        ? `\n\n${block}`
+        : block
+    converted[index] = withTanstackMetadata(
+      {
+        ...host,
+        content:
+          typeof host.content === 'string' && host.content !== ''
+            ? `${host.content}${added}`
+            : Array.isArray(host.content)
+              ? [...host.content, { type: 'text' as const, content: block }]
+              : block,
+      },
+      {
+        subagentText: [
+          ...(tanstackMetadata(host)?.subagentText ?? []),
+          Array.isArray(host.content) ? block : added,
+        ],
+      },
+    )
   }
   return converted
 }
@@ -790,10 +802,12 @@ interface AssistantSegment {
   }>
   /** The blocks of this segment in parts order, for the order map. */
   order: Array<BlockOrderEntry>
+  /** The text that came from folded subagent cards. */
+  cardText: Array<string>
 }
 
 function createSegment(): AssistantSegment {
-  return { contentParts: [], toolCalls: [], order: [] }
+  return { contentParts: [], toolCalls: [], order: [], cardText: [] }
 }
 
 function isToolCallIncluded(part: ToolCallPart): boolean {
@@ -849,7 +863,7 @@ function buildAssistantMessages(uiMessage: UIMessage): Array<ModelMessage> {
       : buildBlockOrder(current.order)
 
     if (force || hasContent || hasToolCalls || hasThinking) {
-      messageList.push({
+      const row: ModelMessage = {
         ...assistantFields,
         role: 'assistant',
         content,
@@ -859,7 +873,12 @@ function buildAssistantMessages(uiMessage: UIMessage): Array<ModelMessage> {
           structuredOutput: current.structuredOutput,
         }),
         ...(blockOrder && { blockOrder }),
-      })
+      }
+      messageList.push(
+        current.cardText.length > 0
+          ? withTanstackMetadata(row, { subagentText: current.cardText })
+          : row,
+      )
       pendingThinking = []
     }
     current = createSegment()
@@ -981,6 +1000,7 @@ function buildAssistantMessages(uiMessage: UIMessage): Array<ModelMessage> {
           const text = `${prefix}${block}`
           current.contentParts.push({ type: 'text', content: text })
           current.order.push({ type: 'text', text })
+          current.cardText.push(text)
         }
         break
       }

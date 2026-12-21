@@ -197,6 +197,9 @@ export function subagentWireText(messages: ReadonlyArray<unknown>): string {
   }
   const nested = splitSubagentWire(messages).groups
   for (const group of nested) {
+    // A child of the adapter stays a card, as in the UI messages: the
+    // adapter keeps its own history.
+    if (isAdapterChild(group.info.metadata)) continue
     const text = subagentWireText(group.messages)
     if (text !== '') blocks.push(`${group.info.name}:\n${text}`)
   }

@@ -314,9 +314,9 @@ oracleProperty<History, Expected>({
   id: 'chat-reload/model-call-steps',
   law: {
     statement:
-      "For every chat() run, the public stream starts with its one RUN_STARTED, so every event of the run comes after it, also in a resumed request; and each model call that sends output is one AG-UI step: STEP_STARTED before its first model event, its model events inside, and STEP_FINISHED with the same stepName and the call finish reason before the next step or RUN_FINISHED. On a durable takeover the stream is the event log the client reads: the first host's chunks, then each chunk the second host does not mark as stored; the log has one RUN_STARTED also when the adapter sends none.",
+      "For every chat() run, the public stream starts with its one RUN_STARTED, so every event of the run comes after it, also in a resumed request; and each model call that sends output is one AG-UI step: STEP_STARTED before its first model event, its model events inside, and STEP_FINISHED with the same stepName and the call finish reason before the next step or RUN_FINISHED. On a durable takeover the stream is the event log the client reads: the first host's chunks, then each chunk the second host does not mark as stored; the log has one RUN_STARTED also when the adapter sends none. When the adapter sends its RUN_STARTED before any other event of a request, the stream's RUN_STARTED is that one, with the adapter's own fields such as the model name (in metadata.tanstack).",
     authority:
-      'Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-17 (seventeenth round): in a resumed request RUN_STARTED comes first; every event of a run comes after its RUN_STARTED; the histories include a takeover of an adapter that sends no RUN_STARTED. 2026-12-16: this law is adopted; chat() emits STEP_STARTED / STEP_FINISHED around each model call, with that call finishReason, model and responseId on STEP_FINISHED, drops the step events an adapter sends itself, and StreamProcessor seals an assistant message on STEP_FINISHED. 2026-12-15: RUN_STARTED comes first, also in outputSchema runs. TextEngine.modelStep: on a takeover, a step event that a stored chunk opens or closes is in the event log too, so the log does not get it a second time (test "marks the step events of a replayed stored prefix as stored too" in chat.test.ts).',
+      'Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-17 (seventeenth round): in a resumed request RUN_STARTED comes first; every event of a run comes after its RUN_STARTED; the histories include a takeover of an adapter that sends no RUN_STARTED. 2026-12-16: this law is adopted; chat() emits STEP_STARTED / STEP_FINISHED around each model call, with that call finishReason, model and responseId on STEP_FINISHED, drops the step events an adapter sends itself, and StreamProcessor seals an assistant message on STEP_FINISHED. 2026-12-15: RUN_STARTED comes first, also in outputSchema runs. TextEngine.modelStep: on a takeover, a step event that a stored chunk opens or closes is in the event log too, so the log does not get it a second time (test "marks the step events of a replayed stored prefix as stored too" in chat.test.ts). 2026-12-21 (eighteenth round, D17): the public RUN_STARTED keeps the own fields of the adapter, such as the model name; docs/adapters/anthropic.md: RUN_STARTED names the model of the call; docs/chat/stream-events.md: if the adapter does not send RUN_STARTED first, chat() sends its own, and TanStack extras live under metadata.tanstack.',
     limits: [
       'A failed model call ends the run with RUN_ERROR and no STEP_FINISHED; only the last model call of a run fails in these histories. A takeover replays the first model call of the first request, and the log ends right after one of its chunks. A log that ends with a step event the first host saved before the next chunk is not generated: the second host sends that step event again, so the log has it twice (waiting for the maintainer).',
       CROWDED_CHAT_LIMIT,
@@ -325,11 +325,26 @@ oracleProperty<History, Expected>({
   owns: [
     'src/activities/chat/index.ts#TextEngine.modelStep',
     'src/activities/chat/index.ts#TextEngine.streamModelResponse',
+    'src/activities/chat/index.ts#TextEngine.startRun',
   ],
-  ...reading('run errors', 'stream lifecycle'),
+  ...reading('run errors', 'stream lifecycle', 'run starts'),
   check: (_plan, observations, expected) => {
     const failed = setupFailure(observations, STEPS, expected)
     if (failed) return failed
+    // The adapter's RUN_STARTED came first: the stream sends that one.
+    const runStarts = (seen(observations, 'run starts')?.value ?? []) as Array<{
+      adapter: unknown
+      stream: unknown
+    }>
+    const lost = runStarts.findIndex(
+      (start) => start.adapter !== null && start.stream !== start.adapter,
+    )
+    if (lost !== -1)
+      return violation(
+        'run starts',
+        `request ${lost + 1} does not send the adapter's RUN_STARTED: ${JSON.stringify(runStarts[lost])}`,
+        STEPS,
+      )
     const events = seen(observations, 'stream lifecycle')
       ?.value as Array<string>
     const fail = (why: string) => violation('stream lifecycle', why, STEPS)
@@ -399,6 +414,23 @@ oracleProperty<History, Expected>({
         trace.map((o) =>
           o.checkpoint === 'stream lifecycle'
             ? { ...o, value: ['event', ...(o.value as Array<string>)] }
+            : o,
+        ),
+    },
+    {
+      // chat() sends its own RUN_STARTED, without the adapter's model.
+      name: "the stream's RUN_STARTED loses the adapter's model",
+      law: STEPS,
+      history: { constructed: 'a server tool returns the string 42' },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === 'run starts'
+            ? {
+                ...o,
+                value: (o.value as Array<{ adapter: unknown }>).map(
+                  (start) => ({ ...start, stream: null }),
+                ),
+              }
             : o,
         ),
     },
@@ -497,9 +529,9 @@ oracleProperty<History, Expected>({
   id: 'chat-reload/harness-child',
   law: {
     statement:
-      "For every chat() run whose adapter passes a child run through (chunks tagged with its subagentRunId), the child's chunks never enter the parent's own message, live or stored: the live chat shows them only on the child's card, also the client's answer to a tool call of the child, and no stored row holds the child's text, message ids, tool calls or call data (model, stop reason).",
+      "For every chat() run whose adapter passes a child run through (chunks tagged with its subagentRunId), the child's chunks never enter the parent's own message, live or stored: the live chat shows them only on the child's card, also the client's answer to a tool call of the child, and no stored row holds the child's text, message ids, tool calls or call data (model, stop reason); nor does any row that the chat the client sends back makes, as UI messages or on the AG-UI wire.",
     authority:
-      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-16 (SL2, subagent C): chunks tagged with subagentRunId never enter the parent's own message, live or stored; ai-persistence stores the child's card, as for native subagents.",
+      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-16 (SL2, subagent C): chunks tagged with subagentRunId never enter the parent's own message, live or stored; ai-persistence stores the child's card, as for native subagents. 2026-12-16: only native subagent cards become text in the parent's stored row; harness cards stay cards. 2026-12-21 (eighteenth round): a harness card in the chat that the client sends back, also on the AG-UI wire (D4).",
     limits: [
       'One child run with text, with or without thinking or a last call of a client tool that the client answers after the run, in the first model call, also when that is the native outputSchema call; the card itself is restored by ai-persistence (its own oracle).',
       CROWDED_CHAT_LIMIT,
@@ -510,11 +542,20 @@ oracleProperty<History, Expected>({
     // A harness child can run in the structured-output call too.
     'src/activities/chat/index.ts#TextEngine.runStructuredFinalization',
   ],
-  ...reading('run errors', 'live chat', 'stored transcript'),
+  ...reading('run errors', 'live chat', 'stored transcript', 'chat sent back'),
   check: (plan, observations, expected) => {
     const failed = setupFailure(observations, CHILD_APART, expected)
     if (failed) return failed
     if (!hasHarnessChild(plan)) return pass
+    const sentBack = seen(observations, 'chat sent back')?.value as
+      | { error?: string }
+      | undefined
+    if (sentBack?.error !== undefined)
+      return violation(
+        'chat sent back',
+        `the chat the client sends back throws: ${sentBack.error}`,
+        CHILD_APART,
+      )
     const live = seen(observations, 'live chat')?.value as Chat
     const cards = live.flatMap((m) =>
       m.parts.filter((part) => part.type === 'subagent'),
@@ -545,9 +586,11 @@ oracleProperty<History, Expected>({
         parts: m.parts.filter((part) => part.type !== 'subagent'),
       })),
     )
-    const stored = JSON.stringify(
+    // The stored rows, and the rows of the chat the client sends back.
+    const stored = JSON.stringify([
       seen(observations, 'stored transcript')?.value,
-    )
+      sentBack,
+    ])
     const leaked = [
       CHILD_TEXT,
       CHILD_THINKING,
@@ -604,6 +647,24 @@ oracleProperty<History, Expected>({
             ? {
                 ...o,
                 value: [...(o.value as Array<object>), { content: CHILD_TEXT }],
+              }
+            : o,
+        ),
+    },
+    {
+      // The server folds the harness card into the parent's history.
+      name: "the wire rows of the chat sent back take the child's text",
+      law: CHILD_APART,
+      history: { constructed: 'a harness child thinks in a tool round' },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === 'chat sent back'
+            ? {
+                ...o,
+                value: {
+                  ...(o.value as object),
+                  wire: [{ role: 'assistant', content: CHILD_TEXT }],
+                },
               }
             : o,
         ),

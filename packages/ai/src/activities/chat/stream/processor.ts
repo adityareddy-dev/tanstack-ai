@@ -285,6 +285,41 @@ function withApprovalAnswers(messages: Array<UIMessage>): Array<UIMessage> {
 }
 
 /**
+ * A snapshot row as the live chat shows it: when its message still holds its
+ * subagent cards, the text that chat() folded from those cards
+ * (metadata.tanstack.subagentText) is for the model, so the cards stay in
+ * its place. The mark itself is wire data and goes.
+ */
+function withoutCardText(message: UIMessage, live: UIMessage | undefined) {
+  const tanstack = tanstackMetadata(message)
+  const folded = tanstack?.subagentText
+  if (!tanstack || !Array.isArray(folded)) return message
+  const { subagentText: _wire, ...rest } = tanstack
+  const { tanstack: _old, ...others } = message.metadata ?? {}
+  const metadata =
+    Object.keys(rest).length > 0 ? { ...others, tanstack: rest } : others
+  const { metadata: _all, ...bare } = message
+  const kept: UIMessage =
+    Object.keys(metadata).length > 0 ? { ...bare, metadata } : bare
+  if (!live?.parts.some((part) => part.type === 'subagent')) return kept
+  let parts = kept.parts
+  for (const text of folded) {
+    const at = parts.findIndex(
+      (part) => part.type === 'text' && part.content.includes(text),
+    )
+    const part = parts[at]
+    if (part?.type !== 'text') continue
+    const content = part.content.replace(text, '')
+    parts = [
+      ...parts.slice(0, at),
+      ...(content === '' ? [] : [{ ...part, content }]),
+      ...parts.slice(at + 1),
+    ]
+  }
+  return { ...kept, parts }
+}
+
+/**
  * The parts with a child's card where the live chat put it: after the first
  * `after` parts that are not cards (all of them when absent) and the cards
  * that follow them, and before the tool results. The card of an agent tool
@@ -578,8 +613,10 @@ export class StreamProcessor {
       error,
     )
 
-    // Step 2: Create a tool-result part (for LLM conversation history)
-    const content = normalizeToolResult(output)
+    // Step 2: Create a tool-result part (for LLM conversation history). A
+    // failed call keeps its error object, as the row of a server tool that
+    // throws does, so a reload shows the same result.
+    const content = normalizeToolResult(error ? { error } : output)
     const toolResultState: ToolResultState = error ? 'error' : 'complete'
 
     // A client tool that the user approved keeps the answer on its result,
@@ -2030,8 +2067,10 @@ export class StreamProcessor {
     // A snapshot replaces the transcript. With no run open (a late join)
     // it also clears stream state. During a run, RUN_STARTED and
     // RUN_FINISHED own that state: clearing it drops the following
-    // RUN_FINISHED (#2391).
-    const duringRun = this.activeRuns.size > 0
+    // RUN_FINISHED (#2391). A run goes on after a tool turn's RUN_FINISHED,
+    // so it is still open then.
+    const duringRun =
+      this.activeRuns.size > 0 || this.toolTurnRunId !== undefined
     if (!duringRun) this.resetStreamState()
     // Normalize AG-UI snapshot messages to UIMessage[] so every message has a
     // `parts` array. AG-UI messages carry `content` but no `parts`, so casting
@@ -2056,12 +2095,14 @@ export class StreamProcessor {
     )
     const reconciled = withApprovalAnswers(
       this.reconcileSnapshotToolCalls(normalized, prevMessages),
-    ).map((msg) => {
-      if (msg.metadata != null) return msg
-      const prev = prevById.get(msg.id)
-      if (prev?.metadata == null) return msg
-      return { ...msg, metadata: prev.metadata }
-    })
+    )
+      .map((msg) => withoutCardText(msg, prevById.get(msg.id)))
+      .map((msg) => {
+        if (msg.metadata != null) return msg
+        const prev = prevById.get(msg.id)
+        if (prev?.metadata == null) return msg
+        return { ...msg, metadata: prev.metadata }
+      })
     const takenOver = this.takenOverHosts(reconciled)
     const next = this.mergeOmittedActivity(
       prevMessages,
@@ -3110,6 +3151,20 @@ export class StreamProcessor {
           ...(responseId !== undefined ? { responseId } : {}),
         }).metadata
     for (const messageId of ids) this.mergeMessageMetadata(messageId, merged)
+    // A loop stop can end a request that made no model call (middleware
+    // stops it after the resumed tools). chat() marks the last assistant
+    // message of the transcript it stores, so the chat marks that one too.
+    if (ids.size === 0 && loopStopped === true) {
+      const last = this.messages.findLast((m) => m.role === 'assistant')
+      if (last && tanstackMetadata(last)?.loopStopped !== true) {
+        this.messages = this.messages.map((message) =>
+          message === last
+            ? withTanstackMetadata(message, { loopStopped: true })
+            : message,
+        )
+        this.emitMessagesChange()
+      }
+    }
     if (this.pendingManualMessageId && ids.has(this.pendingManualMessageId)) {
       this.pendingManualMessageId = null
     }
@@ -3915,6 +3970,8 @@ export class StreamProcessor {
       if (!this.hasError) this.handlePendingToolCalls()
     }
     this.isDone = true
+    // The stream ended, so no run of it goes on after a tool turn.
+    this.toolTurnRunId = undefined
     for (const event of this.closeChunk()) this.dispatchChunk(event)
     this.closeChildChunkLanes()
 

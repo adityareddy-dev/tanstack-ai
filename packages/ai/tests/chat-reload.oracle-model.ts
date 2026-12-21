@@ -55,6 +55,8 @@ import type {
   ToolExecutionContext,
   UIMessage,
 } from '../src/types'
+import { uiMessagesToWire } from '../src/utilities/ag-ui-wire'
+import { chatParamsFromRequestBody } from '../src/utilities/chat-params'
 import { REDACTED_THINKING_ID_PREFIX } from '../src/utilities/reasoning-encrypted-value'
 import {
   asStoredReplay,
@@ -258,6 +260,9 @@ export interface History {
   /** `agentLoopStrategy: maxIterations(rounds)`: the loop stops after the
    * server rounds, before the last agent call. */
   stopsAfterRounds: boolean
+  /** Middleware (`onShouldContinue`) ends the request that answers a server
+   * gate after its resumed tools, before the next model call. */
+  stopsAfterResume: boolean
   /** The chat already holds more than 1000 messages named after the first
    * tool call's id (`call-0-0`, `call-0-0-2`, …): every message of the chat,
    * the user's prompt too. An answer that the tool call names takes the
@@ -289,6 +294,11 @@ export interface History {
   /** On a takeover, the adapter sends RUN_STARTED at the start of each model
    * call; with false it sends none, so chat() makes the run's own. */
   runStarted: boolean
+  /** A server that keeps the client's chat: a request whose answer is only
+   * in the chat is stored first (the chat converted to rows, and the store
+   * gives each tool row an id and a time), and the run starts from the
+   * stored rows, with no resume entry. */
+  storedChat: boolean
 }
 
 /** The user's answer to the gate call's approval, and the value the gate
@@ -319,12 +329,14 @@ type Aside =
   | 'none'
   | 'client before'
   | 'client after'
+  | 'client fails after'
   | 'server before'
   | 'server after'
 const ASIDES = [
   'none',
   'client before',
   'client after',
+  'client fails after',
   'server before',
   'server after',
 ] as const satisfies ReadonlyArray<Aside>
@@ -615,7 +627,7 @@ const foreignStep: fc.Arbitrary<ForeignStep> = fc.oneof(
   }),
 )
 
-export const history: fc.Arbitrary<History> = fc.record({
+const historyFields = {
   user: fc.oneof(text, contentParts),
   userName: maybeWords,
   rounds: fc.array(round, { maxLength: 2 }),
@@ -637,6 +649,7 @@ export const history: fc.Arbitrary<History> = fc.record({
     },
   ),
   stopsAfterRounds: fc.boolean(),
+  stopsAfterResume: fc.constant(false),
   // Rare: a crowded chat makes every run slow.
   crowdedIds: fc.oneof(
     { arbitrary: fc.constant(false), weight: 99 },
@@ -652,6 +665,7 @@ export const history: fc.Arbitrary<History> = fc.record({
     { arbitrary: fc.integer({ min: 1, max: 12 }), weight: 1 },
   ),
   runStarted: fc.boolean(),
+  storedChat: fc.boolean(),
   approval: fc.option(
     fc.oneof(
       fc.record({
@@ -679,6 +693,29 @@ export const history: fc.Arbitrary<History> = fc.record({
     ),
     { nil: null },
   ),
+}
+
+export const history: fc.Arbitrary<History> = fc.record(historyFields)
+
+/** The histories of reload equals live: also middleware that ends the
+ * request that answers a server gate after its resumed tools. */
+export const historyStoppingAfterResume: fc.Arbitrary<History> = fc.record({
+  ...historyFields,
+  stopsAfterResume: fc.boolean(),
+})
+
+/** The histories of the user-content law: also a user message with no
+ * parts. */
+export const historyWithBareUser: fc.Arbitrary<History> = fc.record({
+  ...historyFields,
+  user: fc.oneof(
+    { arbitrary: text, weight: 4 },
+    { arbitrary: contentParts, weight: 4 },
+    {
+      arbitrary: fc.array(fc.constant<UserPart>(TEXT_PART), { maxLength: 0 }),
+      weight: 1,
+    },
+  ),
 })
 
 export const serverCallId = (r: number, i: number) => `call-${r}-${i}`
@@ -686,7 +723,7 @@ export const serverCallId = (r: number, i: number) => `call-${r}-${i}`
 export const clientCallId = (i: number) => `ask-${i}`
 
 /** The tool call that waits on the user's approval. */
-const GATE_CALL = 'gate-0'
+export const GATE_CALL = 'gate-0'
 
 /** The server call of the round before the gate call. */
 const PRE_CALL = 'pre-0'
@@ -701,6 +738,8 @@ export const isUnsent = (plan: Pick<History, 'approval'>) =>
 /** The client call beside the gate call, and the client's answer to it. */
 const ASIDE_CALL = 'ask-g'
 const ASIDE_VALUE = 'answer'
+/** The error of the client's call beside the gate, when it fails. */
+const ASIDE_ERROR = 'the client tool failed'
 /** The server call beside the gate call, which returns 'ok'. */
 const SERVER_ASIDE = 'srv-g'
 /** The call to a tool that does not exist. */
@@ -775,6 +814,30 @@ const cancelsClient = (plan: History) =>
 const sendsServerThread = (plan: History) =>
   plan.serverThread && (plan.approval?.via === 'resume' || cancelsClient(plan))
 
+/** A request whose answer is only in the chat goes to a store first. */
+const storesChat = (plan: History) =>
+  plan.storedChat && plan.approval?.via === 'messages'
+
+/** A denied gate has a stored reply row before chat() answers it. */
+export const keepsDeniedRow = (plan: History) =>
+  storesChat(plan) && plan.approval?.decision === 'denied'
+
+/** The time a store gives the tool rows it keeps. */
+export const STORED_AT = '2026-01-02T03:04:05.000Z'
+
+/** The rows a store keeps: each tool row gets an id and a time. */
+function storedRows(rows: Array<ModelMessage>) {
+  return rows.map((row) =>
+    row.role === 'tool' && row.id === undefined
+      ? {
+          ...row,
+          id: `stored-${row.toolCallId}`,
+          createdAt: new Date(STORED_AT),
+        }
+      : row,
+  )
+}
+
 /** A takeover replays the first `chatStream` call of the first request. A
  * run without the agent loop makes none, so it has nothing to replay. */
 export const replaysFirstCall = (plan: History) =>
@@ -805,6 +868,12 @@ const isFirstCallChild = (plan: History) =>
 /** The loop strategy stops the run after its server rounds. */
 const stopsLoop = (plan: History) =>
   plan.stopsAfterRounds && plan.rounds.length > 0 && plan.approval === null
+
+/** Middleware ends the request that answers a server gate after the gate's
+ * result (its resumed tool), so the plan's rounds and last agent call never
+ * run. */
+export const stopsAfterResume = (plan: History) =>
+  plan.stopsAfterResume && plan.approval?.tool === 'server' && !isUnsent(plan)
 
 /** The tool calls of the round run (a cut answer's calls never run). */
 export const runsTools = (r: Round) => !r.cut
@@ -839,7 +908,7 @@ export function effective(plan: History): History {
         fails: false,
       },
     }
-  const stop = roundsBeforeStop(plan)
+  const stop = stopsAfterResume(plan) ? 0 : roundsBeforeStop(plan)
   if (stop === null) return plan
   return {
     ...plan,
@@ -859,12 +928,15 @@ export const lastCallFails = (plan: History) =>
   plan.ending.fails &&
   !skipsAgentLoop(plan) &&
   !isUnsent(plan) &&
-  !waitsOnClientGate(plan)
+  !waitsOnClientGate(plan) &&
+  !stopsAfterResume(plan)
 
 /** The last agent call runs: the run has an agent loop that does not stop
  * early. */
 const endingRuns = (plan: History) =>
-  !skipsAgentLoop(plan) && roundsBeforeStop(plan) === null
+  !skipsAgentLoop(plan) &&
+  roundsBeforeStop(plan) === null &&
+  !stopsAfterResume(plan)
 
 /**
  * The last agent call sends thinking and no text, and a structured output
@@ -980,6 +1052,10 @@ const STATES = [
   'request sends the transcript the server stored',
   'takeover replays the first model call',
   'takeover of an adapter that sends no RUN_STARTED',
+  'the client sends the error of its call with the approval',
+  'a store keeps the chat that answers the gate',
+  'a user message with no parts',
+  'middleware ends the run after the resumed tools',
 ] as const
 
 const isObject = (value: Json): value is { [k: string]: Json } =>
@@ -1029,6 +1105,9 @@ function reachedStates(planned: History): Array<string> {
   if (typeof plan.user === 'string' && plan.user.trim() === '')
     states.push(STATES[14])
   if (typeof plan.user !== 'string') states.push(STATES[16])
+  if (Array.isArray(plan.user) && plan.user.length === 0)
+    states.push(STATES[71])
+  if (stopsAfterResume(plan)) states.push(STATES[72])
   if (served.some((c) => !c.fails && isContentParts(c.value)))
     states.push(STATES[17])
   if (end.answered && end.clientCalls.some((c) => isContentParts(c.value)))
@@ -1109,6 +1188,9 @@ function reachedStates(planned: History): Array<string> {
   if (planned.approval?.afterRound) states.push(STATES[54])
   if (planned.approval?.tool === 'client') states.push(STATES[55])
   if (planned.approval?.aside.startsWith('client')) states.push(STATES[56])
+  if (planned.approval?.aside === 'client fails after' && !isUnsent(planned))
+    states.push(STATES[69])
+  if (storesChat(planned)) states.push(STATES[70])
   if (planned.approval?.aside.startsWith('server')) states.push(STATES[60])
   if (waitsOnClientGate(planned)) states.push(STATES[61])
   if (callsUnknownTool(planned)) states.push(STATES[57])
@@ -1688,6 +1770,18 @@ const constructedHistories = [
       stopsAfterRounds: true,
     }),
   },
+  {
+    // The streamed structured output sends the run's last RUN_FINISHED, so
+    // the cut turn's RUN_FINISHED is dropped.
+    name: 'a cut tool turn stops the loop, then a structured output',
+    enters: [STATES[30], STATES[36], STATES[37], STATES[38]],
+    build: (g: History): History => ({
+      ...g,
+      rounds: [answered, { ...answered, cut: true }],
+      ending: { ...plainAnswer, structured: fallbackJson },
+      stopsAfterRounds: true,
+    }),
+  },
   ...[
     { ...plainAnswer, thinking: 'hmm', text: null },
     { ...plainAnswer, redacted: 'data', text: null },
@@ -1768,6 +1862,17 @@ const constructedHistories = [
       ...g,
       rounds: [],
       ending: { ...plainAnswer, text: null },
+      harnessChild: 'text',
+    }),
+  },
+  {
+    // The answer's message holds the card and blank text.
+    name: 'a harness child, then a blank answer',
+    enters: [STATES[13], STATES[40]],
+    build: (g: History): History => ({
+      ...g,
+      rounds: [],
+      ending: { ...plainAnswer, text: ' ' },
       harnessChild: 'text',
     }),
   },
@@ -2040,6 +2145,20 @@ const constructedHistories = [
           clientRuns: true,
         },
       ],
+      [
+        // The client's error comes before the gate's result, which the run
+        // makes, and its row keeps the error object.
+        STATES[69],
+        {
+          decision: 'approved',
+          value: 'ran',
+          via: 'resume',
+          afterRound: false,
+          tool: 'server',
+          aside: 'client fails after',
+          clientRuns: true,
+        },
+      ],
       ...(
         [
           ['approved', 'resume', 'server before'],
@@ -2096,6 +2215,33 @@ const constructedHistories = [
       rounds: [answered],
       ending: { ...g.ending, fails: false },
       approval,
+    }),
+  })),
+  // The run reads the reply rows the store keeps as the user's answers
+  // (decision, 2026-12-21).
+  ...(
+    [
+      ['denied', 'server', 'none'],
+      ['denied', 'client', 'none'],
+      ['approved', 'server', 'client before'],
+    ] as const
+  ).map(([decision, tool, aside], n) => ({
+    name: `a store keeps the chat that answers the gate ${n + 1}`,
+    enters: [STATES[70]],
+    build: (g: History): History => ({
+      ...g,
+      rounds: [answered],
+      ending: { ...g.ending, fails: false },
+      approval: {
+        decision,
+        value: 'ran',
+        via: 'messages',
+        afterRound: false,
+        tool,
+        aside,
+        clientRuns: true,
+      },
+      storedChat: true,
     }),
   })),
   {
@@ -2248,6 +2394,20 @@ const constructedHistories = [
           clientRuns: true,
         },
       ],
+      [
+        // The stored thread has no row for the failed client call: the run
+        // writes it from the resume, before the gate's result.
+        STATES[69],
+        {
+          decision: 'approved',
+          value: 'ran',
+          via: 'resume',
+          afterRound: false,
+          tool: 'server',
+          aside: 'client fails after',
+          clientRuns: true,
+        },
+      ],
     ] satisfies Array<[string, Approval]>
   ).map(([state, approval], n) => ({
     name: `the user answers an approval in a server thread ${n + 1}`,
@@ -2326,6 +2486,7 @@ const STOPS_EARLY: ReadonlySet<string> = new Set([
   'the loop stops after a server round, then a structured output',
   'a cut tool turn, then an answer',
   'a cut tool turn stops the loop',
+  'a cut tool turn stops the loop, then a structured output',
 ])
 
 // Every other constructed history reaches its states through the last agent
@@ -2341,9 +2502,11 @@ const withApproval = (c: { name: string }, built: History): History => ({
   crowdedIds: c.name.startsWith('more than 1000 messages')
     ? built.crowdedIds
     : false,
-  approval: c.name.startsWith('the user answers an approval')
-    ? built.approval
-    : null,
+  approval:
+    c.name.startsWith('the user answers an approval') ||
+    c.name.startsWith('a store keeps the chat')
+      ? built.approval
+      : null,
   unknownCall: c.name.startsWith('the model calls a tool that does not exist')
     ? built.unknownCall
     : false,
@@ -2353,6 +2516,9 @@ const withApproval = (c: { name: string }, built: History): History => ({
   // A takeover runs the first request twice.
   takeover: c.name.startsWith('a takeover') ? built.takeover : null,
   runStarted: c.name.startsWith('a takeover') ? built.runStarted : true,
+  storedChat: c.name.startsWith('a store keeps the chat')
+    ? built.storedChat
+    : false,
 })
 
 export const constructed = constructedHistories.map((c) =>
@@ -2503,7 +2669,9 @@ export function model(planned: History): Expected {
         : []),
       // The client answers the client call beside the gate with the
       // approval; a server call beside it runs once the approval is answered.
-      ...(planned.approval?.aside.startsWith('client')
+      // A call that fails has no value.
+      ...(planned.approval?.aside === 'client before' ||
+      planned.approval?.aside === 'client after'
         ? [{ id: ASIDE_CALL, value: ASIDE_VALUE }]
         : []),
       ...(planned.approval?.aside.startsWith('server') && !isUnsent(planned)
@@ -2679,7 +2847,11 @@ function responses(plan: History): Array<FakeResponse> {
   // happen. The fallback structured output reads the next queued answer.
   const run = effective(plan)
   const loop =
-    skipsAgentLoop(plan) || roundsBeforeStop(plan) !== null ? [] : [plan.ending]
+    skipsAgentLoop(plan) ||
+    roundsBeforeStop(plan) !== null ||
+    stopsAfterResume(plan)
+      ? []
+      : [plan.ending]
   return [
     // The first request: a server round when planned, then the gate call.
     ...(plan.approval?.afterRound
@@ -3059,6 +3231,29 @@ function asRealAdapter(
   return adapter
 }
 
+/** An adapter that tells `note` each event it sends. */
+function firstEventOf(
+  adapter: AnyTextAdapter,
+  note: (chunk: StreamChunk) => void,
+) {
+  const watched: AnyTextAdapter = Object.create(adapter)
+  watched.chatStream = async function* (options) {
+    for await (const chunk of adapter.chatStream.call(this, options)) {
+      note(chunk)
+      yield chunk
+    }
+  }
+  const { structuredOutputStream } = adapter
+  if (structuredOutputStream)
+    watched.structuredOutputStream = async function* (options) {
+      for await (const chunk of structuredOutputStream.call(this, options)) {
+        note(chunk)
+        yield chunk
+      }
+    }
+  return watched
+}
+
 /** A takeover's adapter that sends no RUN_STARTED, as the plan says. */
 function withoutRunStarted(plan: History, adapter: AnyTextAdapter) {
   if (plan.runStarted || !replaysFirstCall(plan)) return adapter
@@ -3068,6 +3263,12 @@ function withoutRunStarted(plan: History, adapter: AnyTextAdapter) {
       if (chunk.type !== EventType.RUN_STARTED) yield chunk
   }
   return silent
+}
+
+/** Middleware that ends the run at its next tool phase. */
+const STOP_AFTER_TOOLS: ChatMiddleware = {
+  name: 'stop-after-tools',
+  onShouldContinue: () => false,
 }
 
 /** The middleware of a takeover's second host: a chunk marked as the replay
@@ -3454,6 +3655,15 @@ async function runAndReload(
   let transcript: Array<ModelMessage> = []
   const runErrors: Array<string> = []
   const lifecycle: Array<string> = []
+  // The model on each request's RUN_STARTED: the adapter's, when its
+  // RUN_STARTED is the first event of the request, and the stream's.
+  const runStarts: Array<{ adapter: unknown; stream: unknown }> = []
+  let requestEvents = 0
+  type FirstEvent = { type: string; model: unknown; before: number }
+  let adapterFirst: FirstEvent | undefined
+  let streamStart: { model: unknown } | undefined
+  // Read in a function, so the type is not narrowed to the reset value.
+  const noted = () => ({ first: adapterFirst, start: streamStart })
   // Each model call's tool rows, as the model gets them.
   const modelInputs: Array<Array<string>> = []
   try {
@@ -3480,13 +3690,25 @@ async function runAndReload(
         ),
       )
     // The tool rows the model gets, by tool call id.
-    const live = adapterOf(host(), (messages) =>
+    const ownAdapter = adapterOf(host(), (messages) =>
       modelInputs.push(
         messages.flatMap((m) =>
           m.role === 'tool' ? [m.toolCallId ?? ''] : [],
         ),
       ),
     )
+    // Only the law on the run's start reads the adapter's first event.
+    const live = reads('run starts')
+      ? firstEventOf(
+          ownAdapter,
+          (chunk) =>
+            (adapterFirst ??= {
+              type: chunk.type,
+              model: 'model' in chunk ? chunk.model : undefined,
+              before: requestEvents,
+            }),
+        )
+      : ownAdapter
     const options = {
       threadId: 'thread',
       runId: 'run-1',
@@ -3545,6 +3767,11 @@ async function runAndReload(
     }
     // The client reads each chunk of the stream, or of the event log.
     const read = (chunk: StreamChunk) => {
+      requestEvents++
+      const isOwn = !('subagentRunId' in chunk && chunk.subagentRunId)
+      // chat() moves the adapter's model to metadata.tanstack.
+      if (chunk.type === 'RUN_STARTED' && isOwn)
+        streamStart ??= { model: chunk.metadata?.tanstack?.model }
       if (chunk.type === 'RUN_ERROR') runErrors.push(chunk.message)
       if (chunk.type === 'RUN_FINISHED' && chunk.outcome?.type === 'interrupt')
         interrupts = chunk.outcome.interrupts
@@ -3562,24 +3789,40 @@ async function runAndReload(
       for await (const chunk of streamOf(overrides)) read(chunk)
       processor.finalizeStream()
     }
+    // A request counts its own events, and notes how its run started.
+    const counted = async (go: () => Promise<void>) => {
+      requestEvents = 0
+      adapterFirst = undefined
+      streamStart = undefined
+      await go()
+      const { first, start } = noted()
+      runStarts.push({
+        adapter:
+          first?.type === 'RUN_STARTED' && first.before === 0
+            ? (first.model ?? null)
+            : null,
+        stream: start ? (start.model ?? null) : 'no RUN_STARTED',
+      })
+    }
     /**
      * The first request. On a takeover, the first host runs it until the log
      * holds `takeover` chunks of its first call; the second host starts from
      * the same clock and ids, and the client reads the log: the first host's
      * chunks, then each chunk the second host does not mark as stored.
      */
-    const firstRequest = async (middleware: Array<ChatMiddleware>) => {
-      if (!replaysFirstCall(plan)) return request({ middleware })
-      const back = rewind()
-      const log = await firstHostLog(
-        adapterOf(host(), () => {}),
-        plan.takeover ?? 0,
-        (adapter) => streamOf({ adapter, middleware: [] }),
-      )
-      back()
-      for (const chunk of log) read(chunk)
-      await request({ middleware: [DROP_STORED_REPLAYS, ...middleware] })
-    }
+    const firstRequest = (middleware: Array<ChatMiddleware>) =>
+      counted(async () => {
+        if (!replaysFirstCall(plan)) return request({ middleware })
+        const back = rewind()
+        const log = await firstHostLog(
+          adapterOf(host(), () => {}),
+          plan.takeover ?? 0,
+          (adapter) => streamOf({ adapter, middleware: [] }),
+        )
+        back()
+        for (const chunk of log) read(chunk)
+        await request({ middleware: [DROP_STORED_REPLAYS, ...middleware] })
+      })
     // The interrupt of a client call that the last request ended on.
     const clientInterrupt = (toolCallId: string) =>
       interrupts.find(
@@ -3599,12 +3842,27 @@ async function runAndReload(
       // A server-authoritative thread sends what the server stored; an older
       // client, whose answers are only in its chat, sends the chat.
       const fromServer = plan.serverThread && resume !== undefined
-      await request({
-        runId,
-        parentRunId,
-        messages: fromServer ? thread : processor.getMessages(),
-        ...(resume && { resume }),
-      })
+      const fromStore = storesChat(plan) && resume === undefined
+      const clientChat = processor.getMessages()
+      await counted(() =>
+        request({
+          runId,
+          parentRunId,
+          messages: fromServer
+            ? thread
+            : fromStore
+              ? storedRows(convertMessagesToModelMessages(clientChat))
+              : clientChat,
+          ...(resume && { resume }),
+          // Middleware ends the run after the gate's result.
+          ...(stopsAfterResume(plan) && {
+            middleware: [...options.middleware, STOP_AFTER_TOOLS],
+          }),
+        }),
+      )
+      // The rows the run stores after it answered from the store's rows.
+      if (fromStore && reads('stored rows after the store'))
+        observe('stored rows after the store', data(transcript))
       storeThread(transcript)
     }
     const answerApproval = async (approval: Approval) => {
@@ -3618,7 +3876,10 @@ async function runAndReload(
         gate?.type === 'tool-call' ? (gate.approval?.id ?? '') : ''
       if (decision !== 'cancelled')
         processor.addToolApprovalResponse(interruptId, decision === 'approved')
-      if (answersAside) {
+      const asideFails = aside === 'client fails after'
+      if (answersAside && asideFails)
+        processor.addToolResult(ASIDE_CALL, undefined, ASIDE_ERROR)
+      if (answersAside && !asideFails) {
         processor.addToolResult(ASIDE_CALL, ASIDE_VALUE)
         showOutput(ASIDE_CALL)
       }
@@ -3638,11 +3899,18 @@ async function runAndReload(
             },
         ...(answersAside
           ? [
-              {
-                interruptId: clientInterrupt(ASIDE_CALL),
-                status: 'resolved' as const,
-                payload: ASIDE_VALUE,
-              },
+              asideFails
+                ? {
+                    interruptId: clientInterrupt(ASIDE_CALL),
+                    status: 'resolved' as const,
+                    payload: { error: ASIDE_ERROR },
+                    metadata: { tanstack: { state: 'output-error' } },
+                  }
+                : {
+                    interruptId: clientInterrupt(ASIDE_CALL),
+                    status: 'resolved' as const,
+                    payload: ASIDE_VALUE,
+                  },
             ]
           : []),
       ]
@@ -3710,6 +3978,7 @@ async function runAndReload(
   observe('unchanged changes', unchangedChanges)
   observe('stream ends', streamEnds)
   observe('stream lifecycle', lifecycle)
+  if (reads('run starts')) observe('run starts', runStarts)
   observe('model inputs', modelInputs)
   if (reads('live chat')) observe('live chat', data(processor.getMessages()))
   // The user's message as the client's chat sends it back.
@@ -3722,6 +3991,35 @@ async function runAndReload(
           .at(-1)?.content ?? null,
       ),
     )
+  // The chat the client sends back on the AG-UI wire (the HTTP body), as
+  // the server reads it, and the rows it makes. Only a chat with a harness
+  // card is judged on its rows.
+  const sendsBack = reads('chat sent back') && hasHarnessChild(plan)
+  if (reads('wire user content') || sendsBack) {
+    const sentChat = processor.getMessages()
+    try {
+      const body = await chatParamsFromRequestBody({
+        threadId: 'thread',
+        runId: 'run-next',
+        messages: uiMessagesToWire(sentChat),
+        tools: [],
+        context: [],
+      })
+      const wire = convertMessagesToModelMessages(body.messages)
+      if (reads('wire user content'))
+        observe(
+          'wire user content',
+          data(wire.filter((m) => m.role === 'user').at(-1)?.content ?? null),
+        )
+      if (sendsBack)
+        observe(
+          'chat sent back',
+          data({ ui: convertMessagesToModelMessages(sentChat), wire }),
+        )
+    } catch (error) {
+      observe('chat sent back', { error: errorText(error) })
+    }
+  }
   // A failed run stores no transcript: the client's chat, sent back, is the
   // stored row of the failed call.
   if (lastCallFails(plan) && reads('failed chat reload'))
@@ -4044,14 +4342,34 @@ export function setupFailure(
  * draws one, and state so in their limits (`CROWDED_CHAT_LIMIT`).
  */
 const CROWDED = STATES[41]
+/** A user message with no parts: only the user-content law runs it. */
+const NO_PARTS = STATES[71]
+/** Middleware that ends the run after the resumed tools: only reload
+ * equals live runs it. */
+const STOPS_AFTER_RESUME = STATES[72]
+
 const history$ = {
   arbitrary: history,
-  states: STATES.filter((state) => state !== CROWDED),
-  measured: [CROWDED],
+  states: STATES.filter(
+    (state) =>
+      state !== CROWDED && state !== NO_PARTS && state !== STOPS_AFTER_RESUME,
+  ),
+  measured: [CROWDED, NO_PARTS, STOPS_AFTER_RESUME],
   runs: 40,
   fixedSeeds: [20261112],
   constructed: constructed.filter((c) => !c.name.startsWith('more than 1000')),
 }
+/** The user-content law's own history: a user message with no parts. */
+export const noPartsUser = {
+  name: 'a user message with no parts',
+  enters: [NO_PARTS],
+  build: (g: History): History => ({
+    ...g,
+    user: [],
+    ending: { ...g.ending, fails: false },
+  }),
+}
+
 /** The limit of every law that does not run the crowded chat's constructed
  * history. */
 export const CROWDED_CHAT_LIMIT =
@@ -4060,9 +4378,49 @@ export const CROWDED_CHAT_LIMIT =
 /** The shared histories with the crowded chat, for the laws on message ids. */
 export const withCrowdedChat = {
   ...history$,
-  states: [...STATES],
-  measured: [],
+  states: STATES.filter(
+    (state) => state !== NO_PARTS && state !== STOPS_AFTER_RESUME,
+  ),
+  measured: [NO_PARTS, STOPS_AFTER_RESUME],
   constructed,
+}
+
+/** The histories of reload equals live: the crowded chat, and middleware
+ * that ends the request that answers a server gate after the gate's result
+ * (decision, 2026-12-21). */
+export const withStopAfterResume = {
+  ...withCrowdedChat,
+  arbitrary: historyStoppingAfterResume,
+  states: STATES.filter((state) => state !== NO_PARTS),
+  measured: [NO_PARTS],
+  constructed: [
+    ...constructed,
+    ...(
+      [
+        ['approved', 'resume', 'none'],
+        ['denied', 'messages', 'client after'],
+        ['cancelled', 'resume', 'server before'],
+      ] as const
+    ).map(([decision, via, aside], n) => ({
+      name: `middleware ends the run after the gate's result ${n + 1}`,
+      enters: [STOPS_AFTER_RESUME],
+      build: (g: History): History => ({
+        ...g,
+        rounds: [answered],
+        ending: { ...g.ending, fails: false },
+        stopsAfterResume: true,
+        approval: {
+          decision,
+          value: 'ran',
+          via,
+          afterRound: false,
+          tool: 'server',
+          aside,
+          clientRuns: true,
+        },
+      }),
+    })),
+  ],
 }
 
 /**

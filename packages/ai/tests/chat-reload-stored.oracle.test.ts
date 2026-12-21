@@ -66,10 +66,15 @@ import {
   drive,
   effective,
   enteringOnly,
+  GATE_CALL,
+  keepsDeniedRow,
+  STORED_AT,
   history,
+  historyWithBareUser,
   isUnsent,
   lastCallFails,
   model,
+  noPartsUser,
   reading,
   recordingOnly,
   REPLY_STATES,
@@ -429,15 +434,25 @@ oracleProperty<History, Expected>({
   id: 'chat-reload/user-content',
   law: {
     statement:
-      "For every chat the client sends back, the user's message reaches the model (and the stored row) with one text part as its string (null when empty), and with several text parts or any media as parts.",
+      "For every chat the client sends back, as UI messages or on the AG-UI wire (the HTTP body that chatParamsFromRequestBody reads), the user's message reaches the model (and the stored row) with one text part as its string (null when empty), with several text parts or any media as parts, and with no parts as null.",
     authority:
-      'Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-15 (third round, B8): a text-only user message with more than one text part stays an array of text parts when it goes to the model; one text part still becomes a string. messages.ts userContent.',
+      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-15 (third round, B8): a text-only user message with more than one text part stays an array of text parts when it goes to the model; one text part still becomes a string. messages.ts userContent. 2026-12-21 (eighteenth round): the AG-UI wire form of the chat that the client sends back, the real HTTP path (D4); a user message with no parts reaches the model as content null, today's behaviour (D5).",
     limits:
-      'The last user message of the chat only. A user message with no parts is not generated.',
+      "The last user message of the chat only. Only this law runs the user message with no parts. On the AG-UI wire a user message with no parts goes as empty text and reaches the model as '' (not null), so the wire is not judged for it (waiting for the maintainer).",
   },
-  owns: ['src/activities/chat/messages.ts#userContent'],
-  ...reading('run errors', 'chat user content'),
-  histories: enteringOnly('multimodal user message'),
+  owns: [
+    'src/activities/chat/messages.ts#userContent',
+    'src/activities/chat/messages.ts#convertOwnMessages',
+  ],
+  ...reading('run errors', 'chat user content', 'wire user content'),
+  histories: {
+    ...enteringOnly('multimodal user message', 'a user message with no parts'),
+    arbitrary: historyWithBareUser,
+    constructed: [
+      ...enteringOnly('multimodal user message').constructed,
+      noPartsUser,
+    ],
+  },
   check: (plan, observations, expected) => {
     const failed = setupFailure(observations, USER_CONTENT, expected)
     if (failed) return failed
@@ -447,21 +462,31 @@ oracleProperty<History, Expected>({
         : plan.user
     const [first] = parts
     const owed =
-      parts.length === 1 && first?.type === 'text'
-        ? String(first.content) || null
-        : 'parts'
-    const content = seen(observations, 'chat user content')?.value
-    const shown =
-      typeof content === 'string' || content === null ? content : 'parts'
-    return (
-      differs(
-        'chat user content',
+      parts.length === 0
+        ? null
+        : parts.length === 1 && first?.type === 'text'
+          ? String(first.content) || null
+          : 'parts'
+    // The wire has no form for a user message with no parts: it sends
+    // empty text, so the wire is not judged for it.
+    const checkpoints =
+      parts.length === 0
+        ? ['chat user content']
+        : ['chat user content', 'wire user content']
+    for (const checkpoint of checkpoints) {
+      const content = seen(observations, checkpoint)?.value
+      const shown =
+        typeof content === 'string' || content === null ? content : 'parts'
+      const verdict = differs(
+        checkpoint,
         USER_CONTENT,
         shown,
         owed,
         "the user's content does not reach the model as the client sent it",
-      ) ?? pass
-    )
+      )
+      if (verdict) return verdict
+    }
+    return pass
   },
   calibrations: [
     {
@@ -476,6 +501,101 @@ oracleProperty<History, Expected>({
         trace.map((o) =>
           o.checkpoint === 'chat user content'
             ? { ...o, value: 'looklook' }
+            : o,
+        ),
+    },
+    {
+      name: "the wire loses the user's media",
+      law: USER_CONTENT,
+      history: {
+        constructed: 'a multimodal user message while a client call waits',
+      },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === 'wire user content' ? { ...o, value: 'look' } : o,
+        ),
+    },
+    {
+      name: 'a user message with no parts reaches the model as no parts',
+      law: USER_CONTENT,
+      history: { constructed: 'a user message with no parts' },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === 'chat user content' ? { ...o, value: [] } : o,
+        ),
+    },
+  ],
+})
+
+const DENIED_ROW = "a denied result keeps the earlier row's id and date"
+
+oracleProperty<History, Expected>({
+  id: 'chat-reload/denied-row-keeps-place',
+  law: {
+    statement:
+      "For every run that answers a call with a denied result while the request's rows hold an earlier row of that call, the stored row of the denied result keeps the earlier row's id and createdAt.",
+    authority:
+      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-17 (seventeenth round): a denied or cut result keeps the earlier row's id and date. 2026-12-21 (eighteenth round): chat() reads a marked denial reply row sent without a resume entry as the user's answer. index.ts buildToolResultChunks: only a denied result or replaceExisting (the cut calls of an answer at the output limit) keeps the old message's fields.",
+    limits:
+      "The earlier row is the denial reply of a store that keeps the client's chat before the run, with an id and a time on each tool row. The earlier row of a cut call is the one chat() writes in the same run, with no id or time, so the cut half is not judged.",
+  },
+  owns: ['src/activities/chat/index.ts#TextEngine.buildToolResultChunks'],
+  ...reading('run errors', 'stored rows after the store'),
+  histories: enteringOnly('a store keeps the chat that answers the gate'),
+  check: (plan, observations, expected) => {
+    const failed = setupFailure(observations, DENIED_ROW, expected)
+    if (failed) return failed
+    if (!keepsDeniedRow(plan) || lastCallFails(plan)) return pass
+    const rows = (seen(observations, 'stored rows after the store')?.value ??
+      []) as Array<{
+      role: string
+      toolCallId?: string
+      id?: string
+      createdAt?: string
+      metadata?: { tanstack?: { approval?: { approved?: boolean } } }
+    }>
+    const row = rows.find(
+      (r) => r.role === 'tool' && r.toolCallId === GATE_CALL,
+    )
+    return (
+      differs(
+        'stored rows after the store',
+        DENIED_ROW,
+        {
+          id: row?.id,
+          createdAt: row?.createdAt,
+          approved: row?.metadata?.tanstack?.approval?.approved,
+        },
+        { id: `stored-${GATE_CALL}`, createdAt: STORED_AT, approved: false },
+        "the denied result's row lost the id or time of the earlier row",
+      ) ?? pass
+    )
+  },
+  calibrations: [
+    {
+      name: 'the denied result gets a row of its own',
+      law: DENIED_ROW,
+      history: {
+        constructed: 'a store keeps the chat that answers the gate 1',
+      },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === 'stored rows after the store'
+            ? {
+                ...o,
+                value: (o.value as Array<{ role: string }>).map((row) => {
+                  if (row.role !== 'tool') return row
+                  const {
+                    id: _id,
+                    createdAt: _at,
+                    ...rest
+                  } = row as {
+                    id?: string
+                    createdAt?: string
+                  }
+                  return rest
+                }),
+              }
             : o,
         ),
     },

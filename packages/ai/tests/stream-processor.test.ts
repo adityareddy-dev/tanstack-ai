@@ -2268,6 +2268,21 @@ describe('StreamProcessor', () => {
       expect(toolResultPart.error).toBe('Network error')
     })
 
+    it('keeps the error object as the result of a client tool that failed', () => {
+      const processor = new StreamProcessor()
+      processor.prepareAssistantMessage()
+      processor.processChunk(ev.toolStart('tc-1', 'getWeather'))
+      processor.processChunk(ev.toolEnd('tc-1', 'getWeather', { input: {} }))
+
+      processor.addToolResult('tc-1', undefined, 'Network error')
+
+      // As the row of a server tool that throws, so a reload matches.
+      const toolResultPart = processor
+        .getMessages()[0]!
+        .parts.find((p) => p.type === 'tool-result') as ToolResultPart
+      expect(toolResultPart.content).toBe('{"error":"Network error"}')
+    })
+
     it('addToolResult with missing toolCallId should warn and no-op', () => {
       const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
       const processor = new StreamProcessor()
@@ -3859,6 +3874,43 @@ describe('StreamProcessor', () => {
         ['r', ['A.', 'tool-call']],
         ['r-2', ['B.']],
       ])
+    })
+
+    it('marks the last assistant message when a loop stop ends a request with no model call', () => {
+      const processor = new StreamProcessor()
+      processor.processChunk(ev.runStarted('run-1'))
+      processor.processChunk({
+        type: EventType.TOOL_CALL_START,
+        toolCallId: 'gate',
+        toolCallName: 'guarded',
+        parentMessageId: 'a1',
+        timestamp: Date.now(),
+      })
+      processor.processChunk(ev.toolEnd('gate', 'guarded'))
+      processor.processChunk(ev.runFinished('tool_calls', 'run-1'))
+      processor.finalizeStream()
+      // The next request runs the gate, then middleware stops the loop.
+      processor.prepareAssistantMessage()
+      processor.processChunk(ev.runStarted('run-2'))
+      processor.processChunk({
+        type: EventType.TOOL_CALL_RESULT,
+        toolCallId: 'gate',
+        messageId: 'a1',
+        content: '"ran"',
+        role: 'tool',
+        timestamp: Date.now(),
+      })
+      processor.processChunk({
+        ...ev.runFinished('stop', 'run-2'),
+        metadata: { tanstack: { loopStopped: true } },
+      })
+      processor.finalizeStream()
+
+      // chat() marks the same message in the transcript it stores.
+      const last = processor
+        .getMessages()
+        .findLast((m) => m.role === 'assistant')
+      expect(last?.metadata?.tanstack?.loopStopped).toBe(true)
     })
 
     it('marks the tool turn that a loop stop ends', () => {

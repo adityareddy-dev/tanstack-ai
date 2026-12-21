@@ -766,6 +766,13 @@ export interface TanStackMessageMetadata {
   run?: { id: string; startedAt?: number; finishedAt?: number }
   /** Card data on a child wire message. See `uiMessagesToWire`. */
   subagent?: SubagentWireInfo
+  /**
+   * The text that `convertMessagesToModelMessages` folded into this row from
+   * subagent cards, for the model. A live chat shows the cards instead, so
+   * `StreamProcessor` drops this text from a `MESSAGES_SNAPSHOT` row whose
+   * message still holds its cards.
+   */
+  subagentText?: Array<string>
   /** Thinking signature for a `role: 'reasoning'` fan-out message. */
   signature?: string
   /** Per-tool-call provider metadata keyed by tool call id (e.g. Gemini thoughtSignature). */

@@ -580,6 +580,35 @@ describe('StreamProcessor routed subagent host', () => {
     expect(card.subagent).toMatchObject({ id: 'sub-1', parentRunId: 'run-7' })
   })
 
+  it('keeps the cards in place of their text when a later snapshot holds the folded row', () => {
+    const processor = new StreamProcessor()
+    processor.processChunk(ev.runStarted('run-1'))
+    processor.processChunk(started({ parentMessageId: 'assistant:run-1' }))
+    processor.processChunk(finished())
+    processor.processChunk(ev.runFinished('stop', 'run-1'))
+    processor.finalizeStream()
+    // A second request ends on an interrupt. Its snapshot holds the first
+    // run's row, where chat() folded the card into text for the model.
+    processor.prepareAssistantMessage()
+    processor.processChunk(ev.runStarted('run-2'))
+    processor.processChunk({
+      type: EventType.MESSAGES_SNAPSHOT,
+      messages: [
+        {
+          id: 'assistant:run-1',
+          role: 'assistant',
+          content: 'researcher:\ndone',
+          metadata: { tanstack: { subagentText: ['researcher:\ndone'] } },
+        },
+      ],
+      timestamp: Date.now(),
+    })
+
+    expect(assistants(processor)).toEqual([
+      { id: 'assistant:run-1', parts: ['subagent'] },
+    ])
+  })
+
   it('names the run of a child that a later model call starts', () => {
     const processor = new StreamProcessor()
     processor.processChunk(ev.runStarted('run-7'))
@@ -587,6 +616,38 @@ describe('StreamProcessor routed subagent host', () => {
     processor.processChunk(ev.toolEnd('call-1', 'lookup'))
     // A tool turn ends with a RUN_FINISHED of its own; the run goes on.
     processor.processChunk(ev.runFinished('tool_calls', 'run-7'))
+    processor.processChunk(ev.toolStart('call-2', 'researcher'))
+    processor.processChunk(ev.toolEnd('call-2', 'researcher'))
+    processor.processChunk(started({ parentToolCallId: 'call-2' }))
+
+    const card = processor
+      .getMessages()
+      .flatMap((message) => message.parts)
+      .find((part) => part.type === 'subagent')
+    if (card?.type !== 'subagent') throw new Error('expected a card')
+    expect(card.subagent.parentRunId).toBe('run-7')
+  })
+
+  it('keeps the run open for a snapshot that comes between tool turns', () => {
+    const processor = new StreamProcessor()
+    processor.processChunk(ev.runStarted('run-7'))
+    processor.processChunk(ev.toolStart('call-1', 'lookup'))
+    processor.processChunk(ev.toolEnd('call-1', 'lookup'))
+    processor.processChunk(ev.runFinished('tool_calls', 'run-7'))
+    processor.processChunk({
+      type: EventType.TOOL_CALL_RESULT,
+      toolCallId: 'call-1',
+      messageId: 'call-1',
+      content: '"ok"',
+      role: 'tool',
+      timestamp: Date.now(),
+    })
+    // A server echoes the chat before the next model call of the run.
+    processor.processChunk({
+      type: EventType.MESSAGES_SNAPSHOT,
+      messages: uiMessagesToWire(processor.getMessages()),
+      timestamp: Date.now(),
+    })
     processor.processChunk(ev.toolStart('call-2', 'researcher'))
     processor.processChunk(ev.toolEnd('call-2', 'researcher'))
     processor.processChunk(started({ parentToolCallId: 'call-2' }))

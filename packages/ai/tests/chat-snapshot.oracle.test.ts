@@ -68,8 +68,10 @@
  * key is deep-equal to it, so which copy shows is not judged. `raw` is a
  * non-empty string and the row's content equals it, as `chat()` writes it, so
  * the text beside a part is not judged. `reasoning` is never empty, because
- * the code drops an empty one. Message metadata is not compared. Malformed
- * ui-resource values are not generated.
+ * the code drops an empty one. Only the own-metadata law compares message
+ * metadata: a row's own fields stay on the message, and its part fields
+ * leave (decision, 2026-12-21). Malformed ui-resource values are not
+ * generated.
  */
 import fc from 'fast-check'
 import { differs, oracleProperty, pass, violation } from '@tanstack/oracles'
@@ -96,17 +98,22 @@ interface StoredOutput {
   reasoning?: string
   errorMessage?: string
 }
+/** The row's own metadata: an app key, a `metadata.tanstack` field that is
+ * not a part, both, or none. */
+type Own = 'none' | 'app' | 'tanstack' | 'both'
 /** An AG-UI assistant row: content and metadata, no parts. */
 interface WireRow {
   form: 'wire'
   output: StoredOutput | null
   /** One slot per key. A wire row has no restored parts. */
   slots: Array<'none' | 'listed'>
+  own: Own
 }
 /** A row that already holds `UIMessage` parts, as a TanStack server echoes. */
 interface PartsRow {
   form: 'parts'
   slots: Array<Slot>
+  own: Own
 }
 type Row = WireRow | PartsRow
 interface History {
@@ -152,15 +159,19 @@ const storedOutput: fc.Arbitrary<StoredOutput> = fc.record(
   { requiredKeys: ['raw'] },
 )
 
+const ownMetadataOf = fc.constantFrom<Own>('none', 'app', 'tanstack', 'both')
+
 const row: fc.Arbitrary<Row> = fc.oneof(
   fc.record({
     form: fc.constant('wire' as const),
     output: fc.option(storedOutput, { nil: null }),
     slots: slotArray('none', 'listed'),
+    own: ownMetadataOf,
   }),
   fc.record({
     form: fc.constant('parts' as const),
     slots: slotArray('none', 'listed', 'restored', 'both'),
+    own: ownMetadataOf,
   }),
 )
 
@@ -179,6 +190,8 @@ const STATES = [
   'a row with an unknown or no status',
   'a part keeps every optional field',
   'a part has no optional field',
+  'a row has app metadata',
+  'a row has a tanstack field beside its part fields',
 ] as const
 
 const isRestored = (slot: Slot) => slot === 'restored' || slot === 'both'
@@ -228,6 +241,12 @@ function reachedStates(plan: History) {
         o.reasoning === undefined &&
         o.errorMessage === undefined,
     ),
+    [STATES[10]]: plan.rows.some((r) => r.own === 'app' || r.own === 'both'),
+    [STATES[11]]: plan.rows.some(
+      (r) =>
+        (r.own === 'tanstack' || r.own === 'both') &&
+        (r.slots.some(isListed) || (r.form === 'wire' && r.output !== null)),
+    ),
   }
   return STATES.filter((state) => reached[state])
 }
@@ -236,8 +255,13 @@ const wire = (output: StoredOutput | null, ...listed: Array<number>): Row => ({
   form: 'wire',
   output,
   slots: KEYS.map((_, i) => (listed.includes(i) ? 'listed' : 'none')),
+  own: 'none',
 })
-const restoredRow = (...slots: Array<Slot>): Row => ({ form: 'parts', slots })
+const restoredRow = (...slots: Array<Slot>): Row => ({
+  form: 'parts',
+  slots,
+  own: 'none',
+})
 
 const constructed = [
   {
@@ -329,6 +353,27 @@ const constructed = [
     }),
   },
   {
+    // The part fields leave the metadata; the row's own fields stay.
+    name: 'rows keep their own metadata beside their part fields',
+    enters: [STATES[1], STATES[5], STATES[10], STATES[11]],
+    build: (g: History): History => ({
+      rows: [
+        {
+          ...wire(
+            { status: 'complete', raw: '{"ok":true}', data: { ok: true } },
+            0,
+          ),
+          own: 'both' as const,
+        },
+        {
+          ...restoredRow('restored', 'listed', 'none', 'none'),
+          own: 'tanstack' as const,
+        },
+        ...g.rows,
+      ].slice(0, 3),
+    }),
+  },
+  {
     name: 'parts with no optional field, one with data null',
     enters: [STATES[3], STATES[5], STATES[9]],
     build: (g: History): History => ({
@@ -351,6 +396,8 @@ interface ExpectedRow {
   uiResources: Array<UIResourcePart>
   /** For a structured-output row: its parts other than ui-resources. */
   output?: Array<MessagePart>
+  /** The row's own metadata, which the message keeps. */
+  metadata?: Record<string, unknown>
 }
 interface Expected {
   rows: Array<ExpectedRow>
@@ -380,10 +427,23 @@ function owedOutput(output: StoredOutput): Array<MessagePart> {
   ]
 }
 
+/** The row's own metadata: an app key, and a tanstack field that is no
+ * part. */
+function ownMetadata(r: Row): Record<string, unknown> | undefined {
+  const app = r.own === 'app' || r.own === 'both'
+  const tanstack = r.own === 'tanstack' || r.own === 'both'
+  if (!app && !tanstack) return undefined
+  return {
+    ...(app && { app: { source: 'store' } }),
+    ...(tanstack && { tanstack: { runId: 'run-7' } }),
+  }
+}
+
 function model(plan: History): Expected {
   return {
     rows: plan.rows.map((r, index) => ({
       id: rowId(index),
+      metadata: ownMetadata(r),
       // A key shows once when either the restored parts or the listed
       // copies hold it.
       uiResources: KEYS.flatMap((_, i) => {
@@ -408,12 +468,20 @@ function snapshotRow(r: Row, index: number): WireMessage {
   const listed = KEYS.flatMap((_, i) =>
     isListed(r.slots[i] ?? 'none') ? [resource(i)] : [],
   )
+  const own = ownMetadata(r)
   const tanstack = {
+    ...(own?.tanstack as object | undefined),
     ...(r.form === 'wire' &&
       r.output !== null && { structuredOutput: r.output }),
     ...(listed.length > 0 && { uiResources: listed }),
   }
-  const metadata = Object.keys(tanstack).length > 0 ? { tanstack } : undefined
+  const metadata =
+    own?.app !== undefined || Object.keys(tanstack).length > 0
+      ? {
+          ...(own?.app !== undefined && { app: own.app }),
+          ...(Object.keys(tanstack).length > 0 && { tanstack }),
+        }
+      : undefined
   if (r.form === 'wire') {
     return {
       id,
@@ -460,6 +528,12 @@ function driver(
     'restored messages',
     structuredClone(
       processor.getMessages().map((m) => ({ id: m.id, parts: m.parts })),
+    ),
+  )
+  observe(
+    'restored metadata',
+    structuredClone(
+      processor.getMessages().map((m) => ({ id: m.id, metadata: m.metadata })),
     ),
   )
 }
@@ -670,6 +744,87 @@ oracleProperty<History, Expected>({
                     const { partial: _lost, ...rest } = p
                     return rest
                   }),
+                })),
+              }
+            : o,
+        ),
+    },
+  ],
+})
+
+const OWN_METADATA = "a snapshot row's own metadata shows on the live message"
+
+/** A value as JSON keeps it: a key with no value is not there. */
+const plain = (value: unknown): unknown =>
+  value === undefined ? undefined : JSON.parse(JSON.stringify(value))
+
+oracleProperty<History, Expected>({
+  id: 'chat-snapshot/own-metadata',
+  law: {
+    statement:
+      "For every MESSAGES_SNAPSHOT row, the live message keeps the row's own metadata: its app keys and its metadata.tanstack fields, less the fields that become parts or fields of the message (structuredOutput and uiResources become parts, createdAt the message's createdAt, toolCallMetadata the metadata of the tool-call parts). A row with no own metadata gives a message with none.",
+    authority:
+      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-21 (eighteenth round, D6): a snapshot row's own metadata shows on the live message. messages.ts: message parts are the source of truth, so a message does not keep structuredOutput and uiResources once they are parts; createdAt becomes the message's createdAt, and toolCallMetadata goes onto each tool-call part (docs/protocol/metadata.md).",
+    limits:
+      'One app key and one tanstack field (runId) stand for the own metadata of a row. createdAt and toolCallMetadata are not generated here; the created-at law owns createdAt. The rows go to a new StreamProcessor, so no earlier message merges its metadata.',
+  },
+  owns: ['src/activities/chat/messages.ts#applySnapshotMetadata'],
+  ...shared,
+  check: (_plan, observations, expected) => {
+    const error = seen(observations, 'snapshot error')
+    if (error)
+      return violation(
+        'snapshot error',
+        `the snapshot threw: ${String(error.value)}`,
+        OWN_METADATA,
+      )
+    const restored = (seen(observations, 'restored metadata')?.value ??
+      []) as Array<{ id: string; metadata?: unknown }>
+    for (const owed of expected.rows) {
+      const verdict = differs(
+        'restored metadata',
+        OWN_METADATA,
+        plain(restored.find((m) => m.id === owed.id)?.metadata),
+        owed.metadata,
+        `row ${owed.id}: the message does not keep the row's own metadata`,
+      )
+      if (verdict) return verdict
+    }
+    return pass
+  },
+  calibrations: [
+    {
+      name: "the live message loses the row's own metadata",
+      law: OWN_METADATA,
+      history: {
+        constructed: 'rows keep their own metadata beside their part fields',
+      },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === 'restored metadata'
+            ? {
+                ...o,
+                value: (o.value as Array<{ id: string }>).map((m) => ({
+                  id: m.id,
+                })),
+              }
+            : o,
+        ),
+    },
+    {
+      name: 'the live message keeps a part field in its metadata',
+      law: OWN_METADATA,
+      history: {
+        constructed: 'rows keep their own metadata beside their part fields',
+      },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === 'restored metadata'
+            ? {
+                ...o,
+                value: (o.value as Array<{ id: string }>).map((m) => ({
+                  ...m,
+                  metadata: { tanstack: { runId: 'run-7', uiResources: [] } },
                 })),
               }
             : o,
