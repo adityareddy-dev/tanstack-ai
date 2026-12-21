@@ -131,6 +131,10 @@ Send "Find three facts about squids". The parent model calls the `researcher` to
 
 A child can use tools, MCP, interrupts, and its own nested `subagents`. It can also return a plain value or make an image. See [Return a value, or call any activity](./subagents-advanced#return-a-value-or-call-any-activity).
 
+A grandchild that a child starts with an agent tool call reports to that child through the tool result. Its text does not go into the model history of the parent, as UI messages or on the AG-UI wire.
+
+An adapter can also run children of its own, for example a harness that you call with [`harnessText`](../harness/connect#use-it-as-the-model-of-another-chat). Their cards show in the same way. A card can come before the model call sends any output of its own. The card then stays on the message of that call. That message takes the id that `chat()` stores for the call: the id of its text, its reasoning, or its first tool call.
+
 ## Route, or let the model pick
 
 Without a router, the parent model picks the child. With a router, your code picks it, and the library sends no subagent tools to the model.

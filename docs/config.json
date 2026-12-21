@@ -493,7 +493,7 @@
           "label": "Middleware: Advanced",
           "to": "advanced/middleware-advanced",
           "addedAt": "2026-10-21",
-          "updatedAt": "2026-12-16"
+          "updatedAt": "2026-12-21"
         },
         {
           "label": "Built-in Middleware",
@@ -2255,7 +2255,7 @@
           "label": "AG-UI Client Compliance",
           "to": "migration/ag-ui-compliance",
           "addedAt": "2026-05-16",
-          "updatedAt": "2026-10-22"
+          "updatedAt": "2026-12-21"
         },
         {
           "label": "Sampling â†’ modelOptions",

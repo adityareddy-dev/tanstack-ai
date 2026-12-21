@@ -310,6 +310,8 @@ const redactStructuredOutput: ChatMiddleware = {
 };
 ```
 
+When `chat()` with `outputSchema` returns a promise (no `stream: true`), `onChunk` still sees each chunk of the structured-output call. `ctx.chunkIndex` counts those chunks, as in a streamed run. The run also records the activity rows that a harness child sends in that call.
+
 The config hooks are different because the config at the structured-output step has an `outputSchema` field that `ChatMiddlewareConfig` does not have (see [onStructuredOutputConfig](#onstructuredoutputconfig)). Chunks are always `StreamChunk`, in every phase. So one `onChunk` plus `ctx.phase` (or the CUSTOM event name) covers all cases.
 
 ### onShouldContinue
