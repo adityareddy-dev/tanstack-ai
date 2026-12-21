@@ -63,6 +63,7 @@ import {
   CHILD_STOP,
   CHILD_TEXT,
   CHILD_THINKING,
+  harnessCallMessageId,
   hasHarnessChild,
   lastCallFails,
   reading,
@@ -70,6 +71,7 @@ import {
   serverCallId,
   setupFailure,
   uiPartsOf,
+  withHarnessFirst,
 } from './chat-reload.oracle-model'
 import type { Chat, Expected, History } from './chat-reload.oracle-model'
 
@@ -529,9 +531,9 @@ oracleProperty<History, Expected>({
   id: 'chat-reload/harness-child',
   law: {
     statement:
-      "For every chat() run whose adapter passes a child run through (chunks tagged with its subagentRunId), the child's chunks never enter the parent's own message, live or stored: the live chat shows them only on the child's card, also the client's answer to a tool call of the child, and no stored row holds the child's text, message ids, tool calls or call data (model, stop reason); nor does any row that the chat the client sends back makes, as UI messages or on the AG-UI wire.",
+      "For every chat() run whose adapter passes a child run through (chunks tagged with its subagentRunId), the child's chunks never enter the parent's own message, live or stored: the live chat shows them only on the child's card, also the client's answer to a tool call of the child, and the card stays on the message of the model call that passed the child through, with that call's id; no stored row holds the child's text, message ids, tool calls or call data (model, stop reason); nor does any row that the chat the client sends back makes, as UI messages or on the AG-UI wire.",
     authority:
-      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-16 (SL2, subagent C): chunks tagged with subagentRunId never enter the parent's own message, live or stored; ai-persistence stores the child's card, as for native subagents. 2026-12-16: only native subagent cards become text in the parent's stored row; harness cards stay cards. 2026-12-21 (eighteenth round): a harness card in the chat that the client sends back, also on the AG-UI wire (D4).",
+      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-16 (SL2, subagent C): chunks tagged with subagentRunId never enter the parent's own message, live or stored; ai-persistence stores the child's card, as for native subagents. 2026-12-16: only native subagent cards become text in the parent's stored row; harness cards stay cards. 2026-12-21 (eighteenth round): a harness card in the chat that the client sends back, also on the AG-UI wire (D4). 2026-12-21 (nineteenth round): the card stays on the message of the call that passed it through, with that call's id.",
     limits: [
       'One child run with text, with or without thinking or a last call of a client tool that the client answers after the run, in the first model call, also when that is the native outputSchema call; the card itself is restored by ai-persistence (its own oracle).',
       CROWDED_CHAT_LIMIT,
@@ -543,6 +545,7 @@ oracleProperty<History, Expected>({
     'src/activities/chat/index.ts#TextEngine.runStructuredFinalization',
   ],
   ...reading('run errors', 'live chat', 'stored transcript', 'chat sent back'),
+  histories: withHarnessFirst,
   check: (plan, observations, expected) => {
     const failed = setupFailure(observations, CHILD_APART, expected)
     if (failed) return failed
@@ -565,6 +568,18 @@ oracleProperty<History, Expected>({
       status?: string
       messages?: Chat
     }
+    // The card stays on the message of the call that passed the child
+    // through, with that call's id.
+    const callMessage = harnessCallMessageId(plan)
+    const host = live.find((m) =>
+      m.parts.some((part) => part.type === 'subagent'),
+    )
+    if (callMessage !== undefined && host?.id !== callMessage)
+      return violation(
+        'live chat',
+        `the child's card sits on ${String(host?.id)}, not on the message of its call, ${callMessage}`,
+        CHILD_APART,
+      )
     // The child's text and thinking, and each call with the output it shows.
     const childParts = (card.messages ?? []).flatMap((m) =>
       m.parts.flatMap((part) =>
@@ -647,6 +662,25 @@ oracleProperty<History, Expected>({
             ? {
                 ...o,
                 value: [...(o.value as Array<object>), { content: CHILD_TEXT }],
+              }
+            : o,
+        ),
+    },
+    {
+      // A blank answer gives the card's message back to a generated id.
+      name: "the child's card leaves the message of its call",
+      law: CHILD_APART,
+      history: { constructed: 'a harness child before a blank answer' },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === 'live chat'
+            ? {
+                ...o,
+                value: (o.value as Chat).map((m) =>
+                  m.parts.some((part) => part.type === 'subagent')
+                    ? { ...m, id: 'msg-generated' }
+                    : m,
+                ),
               }
             : o,
         ),

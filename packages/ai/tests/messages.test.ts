@@ -454,6 +454,15 @@ describe('convertMessagesToModelMessages: subagent cards', () => {
     ).not.toContain('Child says hi.')
   })
 
+  it('gives a user message with no parts content null on the AG-UI wire too', () => {
+    const chat: Array<UIMessage> = [{ id: 'u1', role: 'user', parts: [] }]
+    const wire = uiMessagesToWire(chat) as Array<UIMessage | ModelMessage>
+
+    // As from the UI message itself.
+    expect(convertMessagesToModelMessages(chat)[0]?.content).toBeNull()
+    expect(convertMessagesToModelMessages(wire)[0]?.content).toBeNull()
+  })
+
   it("keeps a nested adapter child's text out on the AG-UI wire too", () => {
     // A native child whose own adapter passed a child run through.
     const chat: Array<UIMessage> = [

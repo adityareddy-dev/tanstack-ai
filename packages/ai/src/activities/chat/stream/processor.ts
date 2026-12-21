@@ -379,6 +379,12 @@ export class StreamProcessor {
    */
   private toolTurnRunId: string | undefined
   /**
+   * The messages that a harness card opened: the adapter passed the child
+   * through before its call's own output. The call's first own event (its
+   * reasoning or tool call) names the message, as chat() names that turn.
+   */
+  private readonly cardOpenedIds = new Set<string>()
+  /**
    * A routed run's card message: its current id, and the host id chat()
    * named it with. The parent's answer can take the message over.
    */
@@ -1430,6 +1436,13 @@ export class StreamProcessor {
         this.renameMessage(pendingId, preferredId)
         this.pendingManualMessageId = preferredId
       }
+      if (namingId !== undefined && this.cardOpenedIds.has(preferredId)) {
+        const named = freeMessageId(namingId, this.messages)
+        this.renameMessage(preferredId, named)
+        if (this.pendingManualMessageId === preferredId)
+          this.pendingManualMessageId = named
+        preferredId = named
+      }
       const state = this.getMessageState(preferredId)
       if (state) {
         this.resumeAssistantState(preferredId, state)
@@ -1691,6 +1704,18 @@ export class StreamProcessor {
       caller?.id ??
       this.ensureAssistantMessage(undefined, true, chunk.parentMessageId)
         .messageId
+    // A card that opens the call's message (a harness child that comes
+    // before the call's own output) belongs to that call: the call's
+    // reasoning and tool calls join the message.
+    if (
+      !caller &&
+      chunk.parentMessageId === undefined &&
+      this.messages.find((message) => message.id === messageId)?.parts
+        .length === 0
+    ) {
+      this.cardOpenedIds.add(messageId)
+      this.mergeMessageMetadata(messageId, undefined)
+    }
     if (!caller && chunk.parentMessageId !== undefined)
       this.cardHostIds.set(
         messageId,
@@ -4182,6 +4207,7 @@ export class StreamProcessor {
     this.activeMessageIds.clear()
     this.activeRuns.clear()
     this.toolTurnRunId = undefined
+    this.cardOpenedIds.clear()
     this.cardHostIds.clear()
     this.toolCallToMessage.clear()
     this.structuredMessageIds.clear()

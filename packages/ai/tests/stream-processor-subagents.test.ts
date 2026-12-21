@@ -628,6 +628,56 @@ describe('StreamProcessor routed subagent host', () => {
     expect(card.subagent.parentRunId).toBe('run-7')
   })
 
+  it("names the message a harness card opens after the call's thinking and tool call", () => {
+    const processor = new StreamProcessor()
+    processor.processChunk(ev.runStarted('run-1'))
+    // The adapter passes its child run through before the call's output.
+    processor.processChunk(started())
+    processor.processChunk(finished())
+    for (const type of [
+      EventType.REASONING_START,
+      EventType.REASONING_MESSAGE_START,
+    ] as const)
+      processor.processChunk({
+        type,
+        messageId: 'think-1',
+        ...(type === EventType.REASONING_MESSAGE_START && {
+          role: 'reasoning' as const,
+        }),
+        timestamp: Date.now(),
+      } as StreamChunk)
+    processor.processChunk({
+      type: EventType.REASONING_MESSAGE_CONTENT,
+      messageId: 'think-1',
+      delta: 'Hmm',
+      timestamp: Date.now(),
+    })
+    processor.processChunk({
+      ...ev.toolStart('call-1', 'lookup'),
+      parentMessageId: 'text-1',
+    })
+    processor.processChunk(ev.toolEnd('call-1', 'lookup'))
+
+    // chat() stores the call's row as text-1: the card stays on it.
+    expect(assistants(processor)).toEqual([
+      { id: 'text-1', parts: ['subagent', 'thinking', 'tool-call'] },
+    ])
+  })
+
+  it("names the message a harness card opens after the call's tool call with no parent", () => {
+    const processor = new StreamProcessor()
+    processor.processChunk(ev.runStarted('run-1'))
+    processor.processChunk(started())
+    processor.processChunk(finished())
+    processor.processChunk(ev.toolStart('ask-0', 'ask'))
+    processor.processChunk(ev.toolEnd('ask-0', 'ask'))
+
+    // chat() names a turn that no event names after its first tool call.
+    expect(assistants(processor)).toEqual([
+      { id: 'ask-0', parts: ['subagent', 'tool-call'] },
+    ])
+  })
+
   it('keeps the run open for a snapshot that comes between tool turns', () => {
     const processor = new StreamProcessor()
     processor.processChunk(ev.runStarted('run-7'))

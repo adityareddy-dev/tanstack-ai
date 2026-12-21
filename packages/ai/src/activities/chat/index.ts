@@ -3535,10 +3535,9 @@ class TextEngine<
       } else if (!continues) {
         this.loopStoppedFinishSent = true
         // A streamed finalization sends the RUN_FINISHED that ends the run,
-        // with the loop stop on it.
-        if (this.finalizationOwnsLifecycle())
-          this.discardDeferredToolCallRunFinishedChunks()
-        else yield* this.flushDeferredToolCallRunFinishedChunks()
+        // with the loop stop on it. No later tool phase sends the queued one.
+        if (!this.finalizationOwnsLifecycle())
+          yield* this.flushDeferredToolCallRunFinishedChunks()
       }
       this.toolCallManager.clear()
       this.setToolPhase(continues ? 'continue' : 'stop')

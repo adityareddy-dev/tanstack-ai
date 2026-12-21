@@ -81,6 +81,7 @@ import {
   runsTools,
   seen,
   setupFailure,
+  withOldRows,
 } from './chat-reload.oracle-model'
 import type {
   Expected,
@@ -436,9 +437,9 @@ oracleProperty<History, Expected>({
     statement:
       "For every chat the client sends back, as UI messages or on the AG-UI wire (the HTTP body that chatParamsFromRequestBody reads), the user's message reaches the model (and the stored row) with one text part as its string (null when empty), with several text parts or any media as parts, and with no parts as null.",
     authority:
-      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-15 (third round, B8): a text-only user message with more than one text part stays an array of text parts when it goes to the model; one text part still becomes a string. messages.ts userContent. 2026-12-21 (eighteenth round): the AG-UI wire form of the chat that the client sends back, the real HTTP path (D4); a user message with no parts reaches the model as content null, today's behaviour (D5).",
+      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-15 (third round, B8): a text-only user message with more than one text part stays an array of text parts when it goes to the model; one text part still becomes a string. messages.ts userContent. 2026-12-21 (eighteenth round): the AG-UI wire form of the chat that the client sends back, the real HTTP path (D4); a user message with no parts reaches the model as content null, today's behaviour (D5). 2026-12-21 (nineteenth round): on the AG-UI wire too, where a user message with no parts goes as empty text.",
     limits:
-      "The last user message of the chat only. Only this law runs the user message with no parts. On the AG-UI wire a user message with no parts goes as empty text and reaches the model as '' (not null), so the wire is not judged for it (waiting for the maintainer).",
+      'The last user message of the chat only. Only this law runs the user message with no parts.',
   },
   owns: [
     'src/activities/chat/messages.ts#userContent',
@@ -467,13 +468,7 @@ oracleProperty<History, Expected>({
         : parts.length === 1 && first?.type === 'text'
           ? String(first.content) || null
           : 'parts'
-    // The wire has no form for a user message with no parts: it sends
-    // empty text, so the wire is not judged for it.
-    const checkpoints =
-      parts.length === 0
-        ? ['chat user content']
-        : ['chat user content', 'wire user content']
-    for (const checkpoint of checkpoints) {
+    for (const checkpoint of ['chat user content', 'wire user content']) {
       const content = seen(observations, checkpoint)?.value
       const shown =
         typeof content === 'string' || content === null ? content : 'parts'
@@ -533,15 +528,15 @@ oracleProperty<History, Expected>({
   id: 'chat-reload/denied-row-keeps-place',
   law: {
     statement:
-      "For every run that answers a call with a denied result while the request's rows hold an earlier row of that call, the stored row of the denied result keeps the earlier row's id and createdAt.",
+      "For every run that answers a call with a denied result while the request's rows hold an earlier row of that call, the stored row of the denied result keeps the earlier row's id and createdAt. This holds also when the earlier row is the denial reply of an older store, with no reply mark, and the request sends the denial as a resume entry.",
     authority:
-      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-17 (seventeenth round): a denied or cut result keeps the earlier row's id and date. 2026-12-21 (eighteenth round): chat() reads a marked denial reply row sent without a resume entry as the user's answer. index.ts buildToolResultChunks: only a denied result or replaceExisting (the cut calls of an answer at the output limit) keeps the old message's fields.",
+      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-17 (seventeenth round): a denied or cut result keeps the earlier row's id and date. 2026-12-21 (eighteenth round): chat() reads a marked denial reply row sent without a resume entry as the user's answer. 2026-12-21 (nineteenth round): an unmarked denial row of an older store, with the denial in a resume entry. index.ts buildToolResultChunks: only a denied result or replaceExisting (the cut calls of an answer at the output limit) keeps the old message's fields.",
     limits:
       "The earlier row is the denial reply of a store that keeps the client's chat before the run, with an id and a time on each tool row. The earlier row of a cut call is the one chat() writes in the same run, with no id or time, so the cut half is not judged.",
   },
   owns: ['src/activities/chat/index.ts#TextEngine.buildToolResultChunks'],
   ...reading('run errors', 'stored rows after the store'),
-  histories: enteringOnly('a store keeps the chat that answers the gate'),
+  histories: withOldRows,
   check: (plan, observations, expected) => {
     const failed = setupFailure(observations, DENIED_ROW, expected)
     if (failed) return failed

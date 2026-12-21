@@ -257,6 +257,10 @@ export interface History {
    * that makes a client call ends on a call of the client tool, which the
    * client answers with `addToolResult` after the run. */
   harnessChild: 'none' | 'text' | 'thinking' | 'client call'
+  /** The adapter passes the harness child through before its call's own
+   * output (else after it), so the call's first output names the message
+   * that holds the card. */
+  harnessFirst: boolean
   /** `agentLoopStrategy: maxIterations(rounds)`: the loop stops after the
    * server rounds, before the last agent call. */
   stopsAfterRounds: boolean
@@ -299,6 +303,10 @@ export interface History {
    * gives each tool row an id and a time), and the run starts from the
    * stored rows, with no resume entry. */
   storedChat: boolean
+  /** The store's rows predate the reply marks (an older store): its tool
+   * rows have no `metadata.tanstack`, and the request carries the answer in
+   * a resume entry too. */
+  oldRows: boolean
 }
 
 /** The user's answer to the gate call's approval, and the value the gate
@@ -332,6 +340,9 @@ type Aside =
   | 'client fails after'
   | 'server before'
   | 'server after'
+  /** A client call that the client answers in a later request, not with
+   * the approval: only reload equals live runs it. */
+  | 'client later'
 const ASIDES = [
   'none',
   'client before',
@@ -340,6 +351,37 @@ const ASIDES = [
   'server before',
   'server after',
 ] as const satisfies ReadonlyArray<Aside>
+
+/** The approval of a gate call, with one of these calls beside it. */
+function approvals(asides: ReadonlyArray<Aside>) {
+  return fc.option(
+    fc.oneof(
+      fc.record({
+        decision: fc.constantFrom('approved' as const, 'denied' as const),
+        value: toolValue,
+        via: fc.constantFrom(
+          'resume' as const,
+          'messages' as const,
+          'unsent' as const,
+        ),
+        afterRound: fc.boolean(),
+        tool: fc.constantFrom('server' as const, 'client' as const),
+        aside: fc.constantFrom(...asides),
+        clientRuns: fc.boolean(),
+      }),
+      fc.record({
+        decision: fc.constant('cancelled' as const),
+        value: toolValue,
+        via: fc.constant('resume' as const),
+        afterRound: fc.boolean(),
+        tool: fc.constantFrom('server' as const, 'client' as const),
+        aside: fc.constantFrom(...asides),
+        clientRuns: fc.boolean(),
+      }),
+    ),
+    { nil: null },
+  )
+}
 
 /**
  * One step of a foreign AG-UI stream (a server that is not `chat()`): a new
@@ -650,6 +692,7 @@ const historyFields = {
   ),
   stopsAfterRounds: fc.boolean(),
   stopsAfterResume: fc.constant(false),
+  harnessFirst: fc.constant(false),
   // Rare: a crowded chat makes every run slow.
   crowdedIds: fc.oneof(
     { arbitrary: fc.constant(false), weight: 99 },
@@ -666,42 +709,32 @@ const historyFields = {
   ),
   runStarted: fc.boolean(),
   storedChat: fc.boolean(),
-  approval: fc.option(
-    fc.oneof(
-      fc.record({
-        decision: fc.constantFrom('approved' as const, 'denied' as const),
-        value: toolValue,
-        via: fc.constantFrom(
-          'resume' as const,
-          'messages' as const,
-          'unsent' as const,
-        ),
-        afterRound: fc.boolean(),
-        tool: fc.constantFrom('server' as const, 'client' as const),
-        aside: fc.constantFrom(...ASIDES),
-        clientRuns: fc.boolean(),
-      }),
-      fc.record({
-        decision: fc.constant('cancelled' as const),
-        value: toolValue,
-        via: fc.constant('resume' as const),
-        afterRound: fc.boolean(),
-        tool: fc.constantFrom('server' as const, 'client' as const),
-        aside: fc.constantFrom(...ASIDES),
-        clientRuns: fc.boolean(),
-      }),
-    ),
-    { nil: null },
-  ),
+  oldRows: fc.constant(false),
+  approval: approvals(ASIDES),
 }
 
 export const history: fc.Arbitrary<History> = fc.record(historyFields)
+
+/** The histories of the denied-row law: also an older store whose rows
+ * have no reply marks. */
+export const historyWithOldRows: fc.Arbitrary<History> = fc.record({
+  ...historyFields,
+  oldRows: fc.boolean(),
+})
+
+/** The histories of the harness-child law: also a harness child that the
+ * adapter passes through before its call's own output. */
+export const historyWithHarnessFirst: fc.Arbitrary<History> = fc.record({
+  ...historyFields,
+  harnessFirst: fc.boolean(),
+})
 
 /** The histories of reload equals live: also middleware that ends the
  * request that answers a server gate after its resumed tools. */
 export const historyStoppingAfterResume: fc.Arbitrary<History> = fc.record({
   ...historyFields,
   stopsAfterResume: fc.boolean(),
+  approval: approvals([...ASIDES, 'client later']),
 })
 
 /** The histories of the user-content law: also a user message with no
@@ -816,7 +849,9 @@ const sendsServerThread = (plan: History) =>
 
 /** A request whose answer is only in the chat goes to a store first. */
 const storesChat = (plan: History) =>
-  plan.storedChat && plan.approval?.via === 'messages'
+  plan.storedChat &&
+  (plan.approval?.via === 'messages' ||
+    (plan.oldRows && plan.approval?.via === 'resume'))
 
 /** A denied gate has a stored reply row before chat() answers it. */
 export const keepsDeniedRow = (plan: History) =>
@@ -825,17 +860,30 @@ export const keepsDeniedRow = (plan: History) =>
 /** The time a store gives the tool rows it keeps. */
 export const STORED_AT = '2026-01-02T03:04:05.000Z'
 
-/** The rows a store keeps: each tool row gets an id and a time. */
-function storedRows(rows: Array<ModelMessage>) {
-  return rows.map((row) =>
-    row.role === 'tool' && row.id === undefined
-      ? {
-          ...row,
-          id: `stored-${row.toolCallId}`,
-          createdAt: new Date(STORED_AT),
-        }
-      : row,
-  )
+/** The rows a store keeps: each tool row gets an id and a time. The rows
+ * of an older store have no `metadata.tanstack` on tool rows (no reply
+ * marks). */
+function storedRows(rows: Array<ModelMessage>, old = false) {
+  return rows.map((row) => {
+    if (row.role !== 'tool') return row
+    const { metadata, ...rest } = row
+    const kept = old ? withoutTanstack(metadata) : metadata
+    return {
+      ...rest,
+      ...(kept !== undefined && { metadata: kept }),
+      ...(row.id === undefined && {
+        id: `stored-${row.toolCallId}`,
+        createdAt: new Date(STORED_AT),
+      }),
+    }
+  })
+}
+
+/** Metadata without `tanstack`, or nothing when that leaves it empty. */
+function withoutTanstack(metadata: ModelMessage['metadata']) {
+  if (metadata === undefined) return undefined
+  const { tanstack: _marks, ...rest } = metadata
+  return Object.keys(rest).length > 0 ? rest : undefined
 }
 
 /** A takeover replays the first `chatStream` call of the first request. A
@@ -873,7 +921,12 @@ const stopsLoop = (plan: History) =>
  * result (its resumed tool), so the plan's rounds and last agent call never
  * run. */
 export const stopsAfterResume = (plan: History) =>
-  plan.stopsAfterResume && plan.approval?.tool === 'server' && !isUnsent(plan)
+  plan.stopsAfterResume &&
+  plan.approval?.tool === 'server' &&
+  // A client call beside the gate that waits for a later request makes the
+  // answering request wait, so it has no tool phase to stop.
+  plan.approval.aside !== 'client later' &&
+  !isUnsent(plan)
 
 /** The tool calls of the round run (a cut answer's calls never run). */
 export const runsTools = (r: Round) => !r.cut
@@ -1056,6 +1109,9 @@ const STATES = [
   'a store keeps the chat that answers the gate',
   'a user message with no parts',
   'middleware ends the run after the resumed tools',
+  'harness child before its call output',
+  'an older store keeps the chat that answers the gate',
+  'the client answers a call beside the gate in a later request',
 ] as const
 
 const isObject = (value: Json): value is { [k: string]: Json } =>
@@ -1108,6 +1164,14 @@ function reachedStates(planned: History): Array<string> {
   if (Array.isArray(plan.user) && plan.user.length === 0)
     states.push(STATES[71])
   if (stopsAfterResume(plan)) states.push(STATES[72])
+  if (hasHarnessChild(planned) && plan.harnessFirst) states.push(STATES[73])
+  if (storesChat(planned) && plan.oldRows && plan.approval?.via === 'resume')
+    states.push(STATES[74])
+  if (
+    planned.approval?.aside === 'client later' &&
+    planned.approval.via === 'messages'
+  )
+    states.push(STATES[75])
   if (served.some((c) => !c.fails && isContentParts(c.value)))
     states.push(STATES[17])
   if (end.answered && end.clientCalls.some((c) => isContentParts(c.value)))
@@ -3014,6 +3078,8 @@ function asRealAdapter(
   harnessChild: History['harnessChild'],
   /** The first model call of the plan: a gate call can come before it. */
   firstCall: number,
+  /** The harness child comes before the call's own output. */
+  harnessFirst: boolean,
   /** Gets the messages each model call sends to the model. */
   onInput: (messages: ReadonlyArray<ModelMessage>) => void,
 ) {
@@ -3145,6 +3211,8 @@ function asRealAdapter(
           yield { ...at, type: EventType.REASONING_MESSAGE_END, messageId }
           yield { ...at, type: EventType.REASONING_END, messageId }
         }
+        if (n === firstCall && harnessFirst && harnessChild !== 'none')
+          yield* childRun(harnessChild, options.threadId)
         continue
       }
       if (event.type === 'REASONING_MESSAGE_END' && step.signature !== null)
@@ -3174,6 +3242,7 @@ function asRealAdapter(
       if (
         event.type === 'RUN_FINISHED' &&
         n === firstCall &&
+        !harnessFirst &&
         harnessChild !== 'none'
       )
         yield* childRun(harnessChild, options.threadId)
@@ -3686,6 +3755,7 @@ async function runAndReload(
           plan.plainIds,
           plan.harnessChild,
           gateCalls(plan) + 1,
+          plan.harnessFirst,
           onInput,
         ),
       )
@@ -3841,8 +3911,10 @@ async function runAndReload(
       streamEnds.length = 0
       // A server-authoritative thread sends what the server stored; an older
       // client, whose answers are only in its chat, sends the chat.
-      const fromServer = plan.serverThread && resume !== undefined
-      const fromStore = storesChat(plan) && resume === undefined
+      // An older store sends its rows with the resume entries.
+      const oldStore = storesChat(plan) && plan.oldRows && resume !== undefined
+      const fromStore = (storesChat(plan) && resume === undefined) || oldStore
+      const fromServer = plan.serverThread && resume !== undefined && !oldStore
       const clientChat = processor.getMessages()
       await counted(() =>
         request({
@@ -3851,7 +3923,7 @@ async function runAndReload(
           messages: fromServer
             ? thread
             : fromStore
-              ? storedRows(convertMessagesToModelMessages(clientChat))
+              ? storedRows(convertMessagesToModelMessages(clientChat), oldStore)
               : clientChat,
           ...(resume && { resume }),
           // Middleware ends the run after the gate's result.
@@ -3867,7 +3939,11 @@ async function runAndReload(
     }
     const answerApproval = async (approval: Approval) => {
       const { decision, via, aside, value } = approval
-      const answersAside = aside.startsWith('client')
+      // A later client call waits for a request after the approval. A resume
+      // must answer every interrupt of the batch, so only a chat sent with
+      // no resume entry can leave it for later.
+      const answersLater = aside === 'client later' && via === 'messages'
+      const answersAside = aside.startsWith('client') && !answersLater
       const gate = processor
         .getMessages()
         .flatMap((m) => m.parts)
@@ -3919,17 +3995,43 @@ async function runAndReload(
         'run-1',
         via === 'messages' ? undefined : answers,
       )
-      if (!runsClientGate(plan) || waitsOnClientGate(plan)) return
+      // The client answers its call beside the gate in the next request.
+      const asideAnswer = () => {
+        processor.addToolResult(ASIDE_CALL, ASIDE_VALUE)
+        showOutput(ASIDE_CALL)
+        return [
+          {
+            interruptId: clientInterrupt(ASIDE_CALL),
+            status: 'resolved' as const,
+            payload: ASIDE_VALUE,
+          },
+        ]
+      }
+      if (!runsClientGate(plan) || waitsOnClientGate(plan)) {
+        if (answersLater && !waitsOnClientGate(plan)) {
+          const later = asideAnswer()
+          await nextRequest(
+            'run-3',
+            'run-2',
+            via === 'messages' ? undefined : later,
+          )
+        }
+        return
+      }
       // The client runs the approved gate, and the next request goes on.
       const ran = clientInterrupt(GATE_CALL)
       processor.addToolResult(GATE_CALL, value)
       showOutput(GATE_CALL)
+      const later = answersLater ? asideAnswer() : []
       await nextRequest(
         'run-3',
         'run-2',
         via === 'messages'
           ? undefined
-          : [{ interruptId: ran, status: 'resolved', payload: value }],
+          : [
+              { interruptId: ran, status: 'resolved', payload: value },
+              ...later,
+            ],
       )
     }
     if (plan.approval) {
@@ -4347,14 +4449,29 @@ const NO_PARTS = STATES[71]
 /** Middleware that ends the run after the resumed tools: only reload
  * equals live runs it. */
 const STOPS_AFTER_RESUME = STATES[72]
+/** A harness child before its call's output: only the harness-child law
+ * runs it. */
+const HARNESS_FIRST = STATES[73]
+/** An older store's rows: only the denied-row law runs them. */
+const OLD_ROWS = STATES[74]
+/** A client call beside the gate answered in a later request: only reload
+ * equals live runs it. */
+const ASIDE_LATER = STATES[75]
+/** The states only one law's own histories enter. */
+const ONE_LAW_STATES: ReadonlyArray<string> = [
+  NO_PARTS,
+  STOPS_AFTER_RESUME,
+  HARNESS_FIRST,
+  OLD_ROWS,
+  ASIDE_LATER,
+]
 
 const history$ = {
   arbitrary: history,
   states: STATES.filter(
-    (state) =>
-      state !== CROWDED && state !== NO_PARTS && state !== STOPS_AFTER_RESUME,
+    (state) => state !== CROWDED && !ONE_LAW_STATES.includes(state),
   ),
-  measured: [CROWDED, NO_PARTS, STOPS_AFTER_RESUME],
+  measured: [CROWDED, ...ONE_LAW_STATES],
   runs: 40,
   fixedSeeds: [20261112],
   constructed: constructed.filter((c) => !c.name.startsWith('more than 1000')),
@@ -4378,11 +4495,122 @@ export const CROWDED_CHAT_LIMIT =
 /** The shared histories with the crowded chat, for the laws on message ids. */
 export const withCrowdedChat = {
   ...history$,
-  states: STATES.filter(
-    (state) => state !== NO_PARTS && state !== STOPS_AFTER_RESUME,
-  ),
-  measured: [NO_PARTS, STOPS_AFTER_RESUME],
+  states: STATES.filter((state) => !ONE_LAW_STATES.includes(state)),
+  measured: [...ONE_LAW_STATES],
   constructed,
+}
+
+/** The histories of the harness-child law: also a harness child that the
+ * adapter passes through before its call's own output (decision,
+ * 2026-12-21). */
+export const withHarnessFirst = {
+  ...history$,
+  arbitrary: historyWithHarnessFirst,
+  states: [...history$.states, HARNESS_FIRST],
+  measured: history$.measured.filter((state) => state !== HARNESS_FIRST),
+  constructed: [
+    ...history$.constructed,
+    {
+      // The call's blank text names the message after the card started.
+      name: 'a harness child before a blank answer',
+      enters: [STATES[13], STATES[40], HARNESS_FIRST],
+      build: (g: History): History => ({
+        ...g,
+        rounds: [],
+        ending: { ...plainAnswer, text: ' ' },
+        harnessChild: 'text',
+        harnessFirst: true,
+        plainIds: false,
+        approval: null,
+        takeover: null,
+      }),
+    },
+    {
+      // The call's first tool call names the message: it names no parent.
+      name: 'a harness child before a client call with no parent',
+      enters: [STATES[40], HARNESS_FIRST],
+      build: (g: History): History => ({
+        ...g,
+        rounds: [],
+        ending: {
+          ...plainAnswer,
+          text: null,
+          clientCalls: [{ input: {}, value: 'x' }],
+          answered: false,
+        },
+        harnessChild: 'text',
+        harnessFirst: true,
+        plainIds: true,
+        approval: null,
+        takeover: null,
+      }),
+    },
+    {
+      // The call's thinking joins the message the card opened.
+      name: 'a harness child before thinking and a tool round',
+      enters: [STATES[40], HARNESS_FIRST],
+      build: (g: History): History => ({
+        ...g,
+        rounds: [{ ...answered, thinking: 'hmm' }],
+        ending: plainAnswer,
+        harnessChild: 'text',
+        harnessFirst: true,
+        plainIds: false,
+        approval: null,
+        takeover: null,
+      }),
+    },
+  ],
+}
+
+/** The histories of the denied-row law: the stores that keep the chat that
+ * answers the gate, also an older store whose rows have no reply marks and
+ * whose request sends the denial as a resume entry (decision, 2026-12-21). */
+export const withOldRows = {
+  ...enteringOnly('a store keeps the chat that answers the gate'),
+  arbitrary: historyWithOldRows,
+  states: ['a store keeps the chat that answers the gate', OLD_ROWS],
+  constructed: [
+    ...enteringOnly('a store keeps the chat that answers the gate').constructed,
+    ...(['server', 'client'] as const).map((tool, n) => ({
+      name: `an older store keeps the chat that denies the gate ${n + 1}`,
+      enters: [OLD_ROWS],
+      build: (g: History): History => ({
+        ...g,
+        rounds: [answered],
+        ending: { ...g.ending, fails: false },
+        approval: {
+          decision: 'denied',
+          value: 'ran',
+          via: 'resume',
+          afterRound: false,
+          tool,
+          aside: 'none',
+          clientRuns: true,
+        },
+        storedChat: true,
+        oldRows: true,
+      }),
+    })),
+  ],
+}
+
+/** The id of the message of the model call that passed the harness child
+ * through, where the plan names it: a run with no gate, no takeover and no
+ * rounds, whose call sends text with the ids it names. */
+export function harnessCallMessageId(plan: History): string | undefined {
+  const run = effective(plan)
+  if (
+    !hasHarnessChild(plan) ||
+    plan.plainIds ||
+    plan.approval !== null ||
+    plan.takeover !== null ||
+    run.rounds.length > 0 ||
+    run.ending.structured?.native === true ||
+    run.ending.text === null
+  )
+    return undefined
+  return 'run-1-text-1'
 }
 
 /** The histories of reload equals live: the crowded chat, and middleware
@@ -4391,8 +4619,15 @@ export const withCrowdedChat = {
 export const withStopAfterResume = {
   ...withCrowdedChat,
   arbitrary: historyStoppingAfterResume,
-  states: STATES.filter((state) => state !== NO_PARTS),
-  measured: [NO_PARTS],
+  states: STATES.filter(
+    (state) =>
+      !ONE_LAW_STATES.includes(state) ||
+      state === STOPS_AFTER_RESUME ||
+      state === ASIDE_LATER,
+  ),
+  measured: ONE_LAW_STATES.filter(
+    (state) => state !== STOPS_AFTER_RESUME && state !== ASIDE_LATER,
+  ),
   constructed: [
     ...constructed,
     ...(
@@ -4416,6 +4651,33 @@ export const withStopAfterResume = {
           afterRound: false,
           tool: 'server',
           aside,
+          clientRuns: true,
+        },
+      }),
+    })),
+    // The client answers its call beside the gate in the request after the
+    // approval (decision, 2026-12-21).
+    ...(
+      [
+        ['approved', 'server'],
+        ['denied', 'server'],
+        ['approved', 'client'],
+      ] as const
+    ).map(([decision, tool], n) => ({
+      name: `the client answers a call beside the gate later ${n + 1}`,
+      enters: [ASIDE_LATER],
+      build: (g: History): History => ({
+        ...g,
+        rounds: [answered],
+        ending: { ...g.ending, fails: false },
+        stopsAfterResume: false,
+        approval: {
+          decision,
+          value: 'ran',
+          via: 'messages',
+          afterRound: false,
+          tool,
+          aside: 'client later',
           clientRuns: true,
         },
       }),

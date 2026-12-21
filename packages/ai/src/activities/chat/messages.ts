@@ -146,7 +146,7 @@ function userContent(
   parts: Array<ContentPart>,
 ): string | null | Array<ContentPart> {
   const [first] = parts
-  if (parts.length === 1 && first?.type === 'text') return first.content || null
+  if (first?.type === 'text' && parts.length === 1) return first.content || null
   return parts.length > 0 ? parts : null
 }
 
@@ -355,6 +355,13 @@ function convertOwnMessages(
           metadata: modelMessage.metadata,
         }),
       })
+      continue
+    }
+
+    // The AG-UI wire has no form for a user message with no parts and sends
+    // empty text. It reaches the model as null, as from the UI parts.
+    if (role === 'user' && (msg as { content?: unknown }).content === '') {
+      modelMessages.push({ ...modelMessage, content: null })
       continue
     }
 
