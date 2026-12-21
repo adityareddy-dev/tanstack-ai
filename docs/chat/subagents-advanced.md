@@ -53,6 +53,18 @@ const plan = {
 
 A later user message can also read that child text. The assistant message keeps the name and text of each child, so the next turn still has the notes.
 
+The parent model reads that message as the block of each child first. If main also wrote text on that message, a blank line and the text of main come after the blocks. UI messages and the AG-UI wire give the model the same text. For example, after a handoff:
+
+```text
+researcher:
+Squids have three hearts.
+
+writer:
+A squid pumps blue blood with three hearts.
+
+Squids have three hearts and blue blood.
+```
+
 ### Build the plan with `subagentRoute`
 
 `subagentRoute` makes one yes/no question for each agent and asks Jev for the order. Jev picks `parallel` when no agent must read text from another agent. The same topic is not a reason to wait. Jev picks `sequence` only when a later agent must read the earlier text, such as research notes and then a draft.

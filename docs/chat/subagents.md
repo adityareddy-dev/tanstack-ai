@@ -133,7 +133,9 @@ A child can use tools, MCP, interrupts, and its own nested `subagents`. It can a
 
 A grandchild that a child starts with an agent tool call reports to that child through the tool result. Its text does not go into the model history of the parent, as UI messages or on the AG-UI wire.
 
-An adapter can also run children of its own, for example a harness that you call with [`harnessText`](../harness/connect#use-it-as-the-model-of-another-chat). Their cards show in the same way. A card can come before the model call sends any output of its own. The card then stays on the message of that call. That message takes the id that `chat()` stores for the call: the id of its text, its reasoning, or its first tool call.
+An adapter can also run children of its own, for example a harness that you call with [`harnessText`](../harness/connect#use-it-as-the-model-of-another-chat). Their cards show in the same way.
+
+A card of such a child can come before the model call sends any output of its own. The card then stays on the message of that call. If no event named that message yet, the client opened it as a placeholder. The placeholder takes the id that `chat()` stores for the call: the id of its text, its reasoning, or its first tool call. A message that the server already named with `TEXT_MESSAGE_START` keeps its id.
 
 ## Route, or let the model pick
 

@@ -170,6 +170,8 @@ Claude can send a redacted thinking block. It is encrypted, so it has no text. I
 
 Keep the part in your stored messages. The next request sends it back to Claude unchanged. In a UI, the part from `useChat` has an empty `content`. Show a short label such as "Thinking hidden" in place of the empty text.
 
+A redacted block can open an assistant message that no text or tool call names. That message takes the id of the block without the `redacted_thinking-` prefix. The live message and the stored message have the same id.
+
 ### The block order goes back to the model
 
 The stored message keeps a `blockOrder` map. The next request sends the blocks in the same order. Claude needs this, because it signs each thinking block against the blocks before it.

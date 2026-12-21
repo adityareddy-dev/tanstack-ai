@@ -241,6 +241,7 @@ Some model calls send only thinking or tool calls. No text event and no `parentM
 - If another message already has that id, the new message gets `-2`, `-3`, and so on, after the id.
 - The live message and the stored message have the same id.
 - A later text event or `parentMessageId` in the same model call replaces the id.
+- The id of a redacted thinking block loses its `redacted_thinking-` prefix. See [Redacted thinking](./thinking-content#redacted-thinking).
 
 ### Model call steps
 
@@ -317,9 +318,10 @@ const { messages } = useChat({
 
 Pass `events` to `StreamProcessor` to see the messages while the chunks arrive:
 
-- `onMessagesChange` runs only when the messages change. A chunk that changes nothing does not call it.
+- `onMessagesChange` runs only when the messages change. A chunk that changes nothing does not call it, for example a loop-stopped `RUN_FINISHED` that comes a second time after a reconnect.
 - `onStreamEnd` runs one time for each run. It gets the last assistant message that the chat shows. This is also true when a `MESSAGES_SNAPSHOT` replaced the streamed messages, for example at an interrupt.
 - If the run shows no assistant message, `onStreamEnd` does not run.
+- A `MESSAGES_SNAPSHOT` that comes after the run, with no run open, starts a stream of its own. Its stream end runs `onStreamEnd` once more, with the last assistant message that the snapshot shows.
 - At the end of a run, an assistant message with only blank text is removed. A reload does not show it either. If the run failed, the message stays.
 
 On the server:
