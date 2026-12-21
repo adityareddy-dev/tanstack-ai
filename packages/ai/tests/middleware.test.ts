@@ -1925,6 +1925,79 @@ describe('chat() middleware', () => {
       // RUN_FINISHED.
       expect(indices).toEqual([0, 1, 2, 3, 4, 5])
     })
+
+    /** A non-streamed outputSchema run whose native structured call passes
+     * a harness child through, with the child's activity. */
+    async function promisedRun() {
+      const child = { subagentRunId: 'sa-1', timestamp: 0 }
+      const { adapter } = createMockAdapter({
+        structuredOutputStream: async function* () {
+          yield ev.runStarted()
+          yield { ...child, type: EventType.SUBAGENT_STARTED, name: 'helper' }
+          yield {
+            ...child,
+            type: EventType.ACTIVITY_SNAPSHOT,
+            messageId: 'act-1',
+            activityType: 'progress',
+            content: { done: 1 },
+          }
+          yield { ...child, type: EventType.SUBAGENT_FINISHED }
+          yield ev.textStart('answer')
+          yield ev.textContent('{"a":1}', 'answer')
+          yield ev.textEnd('answer')
+          yield {
+            type: EventType.CUSTOM,
+            name: 'structured-output.complete',
+            value: { object: { a: 1 }, raw: '{"a":1}' },
+            timestamp: 0,
+          }
+          yield ev.runFinished('stop')
+        } as (opts: unknown) => AsyncIterable<StreamChunk>,
+      })
+      const indices: Array<number> = []
+      let activities: unknown
+      const result = await chat({
+        threadId: 'thread-1',
+        adapter,
+        messages: [{ role: 'user', content: 'Hi' }],
+        outputSchema: z.object({ a: z.number() }),
+        middleware: [
+          {
+            name: 'recorder',
+            onChunk: (ctx) => {
+              indices.push(ctx.chunkIndex)
+            },
+            onFinish: (ctx) => {
+              activities = ctx.activities
+            },
+          },
+        ],
+      })
+      return { result, indices, activities }
+    }
+
+    it('counts every chunk of a non-streamed outputSchema run', async () => {
+      const { result, indices } = await promisedRun()
+
+      expect(result).toEqual({ a: 1 })
+      // The Promise caller drops what the run yields, but the run sends
+      // each chunk: RUN_STARTED, the child's three events, the answer's
+      // three, structured-output.complete, RUN_FINISHED.
+      expect(indices).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8])
+    })
+
+    it("records a harness child's activity in a non-streamed outputSchema run", async () => {
+      const { activities } = await promisedRun()
+
+      expect(activities).toMatchObject([
+        {
+          id: 'act-1',
+          activityType: 'progress',
+          content: { done: 1 },
+          subagentRunId: 'sa-1',
+        },
+      ])
+    })
   })
 
   // ==========================================================================

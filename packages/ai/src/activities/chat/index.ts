@@ -1047,10 +1047,13 @@ interface TextEngineConfig<
    * pipeline. See `runStructuredFinalization` for the flow.
    *
    * - jsonSchema: the JSON Schema to send to the provider
-   * - yieldChunks: when true, finalization chunks are yielded to the caller
-   *   (used by runStreamingStructuredOutput). When false, chunks are
-   *   consumed internally for middleware visibility but not yielded
-   *   (used by runAgenticStructuredOutput).
+   * - yieldChunks: when true, the run also sends the finalization's step
+   *   events and structured-output events (used by
+   *   runStreamingStructuredOutput). When false, the caller drops what the
+   *   run yields and reads the result from the engine (used by
+   *   runAgenticStructuredOutput). In both modes each chunk of the
+   *   finalization call goes through middleware and counts for
+   *   ctx.chunkIndex.
    * - normalize: optional schema-aware transform applied to the captured
    *   structured-output object the moment it enters the engine — BEFORE it is
    *   stored, validated, or yielded. Used to undo strict-mode null-widening
@@ -5484,9 +5487,10 @@ class TextEngine<
 
   /**
    * Run the final structured-output adapter call through the middleware
-   * pipeline. Yields chunks to the caller only when
-   * `this.finalStructuredOutput.yieldChunks` is true; otherwise consumes
-   * silently while still piping through middleware.
+   * pipeline, and yield its chunks. A Promise caller
+   * (`this.finalStructuredOutput.yieldChunks` false) drops them. Only a
+   * yieldChunks caller also gets the step events and the structured-output
+   * events.
    *
    * On success, populates this.structuredOutputResult.
    * On failure, populates this.finalizationError.
@@ -5668,7 +5672,7 @@ class TextEngine<
       }
     })()
 
-    // Pipe chunks through middleware; yield to consumer only when yieldChunks=true
+    // Pipe chunks through middleware and yield them. A Promise caller drops them.
     for await (const raw of guardedStream) {
       // Honor cancellation between chunks (mirrors streamModelResponse).
       if (this.isCancelled()) {
@@ -5692,14 +5696,15 @@ class TextEngine<
 
       if (isAdapterStep(raw) || isChildRunEvent(raw)) continue
       // A child's chunks go to its card, never into the structured answer:
-      // they pass through, and nothing here reads them.
+      // they pass through, and nothing here reads them. A Promise caller
+      // drops what the run yields, but the run still counts each chunk
+      // (ctx.chunkIndex) and records the child's activity.
       if (isSubagentChunk(raw)) {
         const childChunks = await this.middlewareRunner.runOnChunk(
           this.middlewareCtx,
           markAdapterChild(raw),
         )
-        if (this.finalStructuredOutput.yieldChunks)
-          for (const spec of this.emitPublicChunks(childChunks)) yield spec
+        for (const spec of this.emitPublicChunks(childChunks)) yield spec
         continue
       }
       {
@@ -5852,10 +5857,11 @@ class TextEngine<
           outboundChunk,
         )
 
-        // 7c. Decide consumer visibility — only yieldChunks=true callers get them.
-        // The run already started, so emitPublicChunks drops this stream's
-        // RUN_STARTED. Its RUN_FINISHED is the one that ends the run.
-        if (this.finalStructuredOutput.yieldChunks) {
+        // 7c. Send the chunks. A Promise caller drops them, but the run
+        // still counts each one (ctx.chunkIndex). The run already started,
+        // so emitPublicChunks drops this stream's RUN_STARTED. Its
+        // RUN_FINISHED is the one that ends the run.
+        {
           for (const spec of this.emitPublicChunks(outputChunks)) {
             if (spec.type === EventType.RUN_ERROR) {
               runErrorYielded = true
@@ -7585,14 +7591,16 @@ async function* streamWithChildUsage(
 
 /**
  * The routed run's host row. Same id as the recorder's parent row, so the
- * stored thread keeps one host message for the cards.
+ * stored thread keeps one host message for the cards. Its text is for the
+ * model: a live chat shows the cards (metadata.tanstack.subagentText).
  */
 function hostRow(runId: string, childText: string): ModelMessage {
+  const content = childText || 'Subagent finished.'
   return {
     id: subagentHostMessageId(runId),
     role: 'assistant',
-    content: childText || 'Subagent finished.',
-    metadata: { tanstack: { runId } },
+    content,
+    metadata: { tanstack: { runId, subagentText: [content] } },
   }
 }
 
@@ -7816,7 +7824,7 @@ async function* runRoutedSubagents(
         .filter((block) => block !== '')
         .join('\n\n')
       for (const name of step.names) {
-        const named = textByName.get(name)?.trim()
+        const named = (textByName.get(name) ?? '').trim()
         if (named) namedTexts.push(`${name}:\n${named}`)
       }
       if (text) {

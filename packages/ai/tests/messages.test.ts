@@ -463,6 +463,60 @@ describe('convertMessagesToModelMessages: subagent cards', () => {
     expect(convertMessagesToModelMessages(wire)[0]?.content).toBeNull()
   })
 
+  it("keeps the text of a grandchild that a child's tool call started out of the history", () => {
+    // The child's agent tool call started the grandchild: its result is the
+    // grandchild's report, as for a child that a tool call starts.
+    const chat: Array<UIMessage> = [
+      {
+        id: 'a1',
+        role: 'assistant',
+        parts: [
+          {
+            type: 'subagent',
+            subagent: {
+              id: 'sa-1',
+              name: 'helper',
+              status: 'finished',
+              messages: [
+                {
+                  id: 'c1',
+                  role: 'assistant',
+                  parts: [
+                    {
+                      type: 'subagent',
+                      subagent: {
+                        id: 'sa-2',
+                        name: 'grand',
+                        status: 'finished',
+                        parentToolCallId: 'call-1',
+                        messages: [
+                          {
+                            id: 'g1',
+                            role: 'assistant',
+                            parts: [{ type: 'text', content: 'Grand note.' }],
+                          },
+                        ],
+                      },
+                    },
+                    { type: 'text', content: 'Child says hi.' },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ]
+    const wire = uiMessagesToWire(chat) as Array<UIMessage | ModelMessage>
+
+    expect(convertMessagesToModelMessages(chat)[0]?.content).toBe(
+      'helper:\nChild says hi.',
+    )
+    expect(convertMessagesToModelMessages(wire)[0]?.content).toBe(
+      'helper:\nChild says hi.',
+    )
+  })
+
   it("keeps a nested adapter child's text out on the AG-UI wire too", () => {
     // A native child whose own adapter passed a child run through.
     const chat: Array<UIMessage> = [

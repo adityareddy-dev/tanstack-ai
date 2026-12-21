@@ -477,17 +477,18 @@ export async function attachSubagentCards(
         : [],
     )
     // The host row's text is the children's text, for the model. The cards
-    // show it. A handoff answer keeps its own text.
-    const parts =
-      routed && !answerOf.has(message)
-        ? message.parts.filter((part) => part.type !== 'text')
-        : message.parts
+    // show it, so the text and its mark (metadata.tanstack.subagentText) go.
+    // A handoff answer keeps its own text.
+    const showsCards = routed !== undefined && !answerOf.has(message)
+    const parts = showsCards
+      ? message.parts.filter((part) => part.type !== 'text')
+      : message.parts
     // A child starts before its tool call has a result.
     const firstResult = parts.findIndex((part) => part.type === 'tool-result')
     const cut = firstResult === -1 ? parts.length : firstResult
     return [
       {
-        ...message,
+        ...(showsCards ? withoutFoldedMark(message) : message),
         parts: [
           ...(routed ?? []),
           ...parts.slice(0, cut),
@@ -497,6 +498,17 @@ export async function attachSubagentCards(
       },
     ]
   })
+}
+
+/**
+ * A host message without the folded-text mark (metadata.tanstack.subagentText).
+ * A host message has `metadata.tanstack.runId` (see messageRunId), so
+ * `tanstack` is there and stays.
+ */
+function withoutFoldedMark(message: UIMessage): UIMessage {
+  const { tanstack, ...others } = message.metadata ?? {}
+  const { subagentText: _folded, ...rest } = tanstack
+  return { ...message, metadata: { ...others, tanstack: rest } }
 }
 
 /** A stored child transcript without its card-only placeholder. */

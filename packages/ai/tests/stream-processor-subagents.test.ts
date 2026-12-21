@@ -311,6 +311,15 @@ describe('StreamProcessor routed subagent host', () => {
       timestamp: Date.now(),
       ...fields,
     }) satisfies SubagentStartedEvent
+  /** A routed child's card: chat() names its message after the run and
+   * puts the router plan on it. */
+  const routed = (runId = 'run-1') =>
+    started({
+      parentMessageId: `assistant:${runId}`,
+      metadata: {
+        tanstack: { subagentPlan: { steps: [{ names: ['researcher'] }] } },
+      },
+    })
   const finished = () =>
     ({
       type: EventType.SUBAGENT_FINISHED,
@@ -329,7 +338,7 @@ describe('StreamProcessor routed subagent host', () => {
   it('names the card message with the parentMessageId of SUBAGENT_STARTED', () => {
     const processor = new StreamProcessor()
     processor.processChunk(ev.runStarted())
-    processor.processChunk(started({ parentMessageId: 'assistant:run-1' }))
+    processor.processChunk(routed())
     processor.processChunk(finished())
     processor.processChunk(ev.runFinished())
     processor.finalizeStream()
@@ -342,7 +351,7 @@ describe('StreamProcessor routed subagent host', () => {
   it("lets the parent's answer take over the named card message", () => {
     const processor = new StreamProcessor()
     processor.processChunk(ev.runStarted())
-    processor.processChunk(started({ parentMessageId: 'assistant:run-1' }))
+    processor.processChunk(routed())
     processor.processChunk(finished())
     processor.processChunk(ev.textStart('answer'))
     processor.processChunk(ev.textContent('Done', 'answer'))
@@ -397,7 +406,7 @@ describe('StreamProcessor routed subagent host', () => {
   it('keeps the cards on the host message when the answer is blank', () => {
     const processor = new StreamProcessor()
     processor.processChunk(ev.runStarted())
-    processor.processChunk(started({ parentMessageId: 'assistant:run-1' }))
+    processor.processChunk(routed())
     processor.processChunk(finished())
     processor.processChunk(ev.textStart('answer'))
     processor.processChunk(ev.textContent(' ', 'answer'))
@@ -416,7 +425,7 @@ describe('StreamProcessor routed subagent host', () => {
   it('keeps the host id when a routed child fails the run', () => {
     const processor = new StreamProcessor()
     processor.processChunk(ev.runStarted())
-    processor.processChunk(started({ parentMessageId: 'assistant:run-1' }))
+    processor.processChunk(routed())
     processor.processChunk({
       type: EventType.SUBAGENT_ERROR,
       subagentRunId: 'sub-1',
@@ -489,7 +498,7 @@ describe('StreamProcessor routed subagent host', () => {
   it("keeps a handoff's cards first on main's answer after the snapshot of a run that waits", () => {
     const processor = new StreamProcessor()
     processor.processChunk(ev.runStarted())
-    processor.processChunk(started({ parentMessageId: 'assistant:run-1' }))
+    processor.processChunk(routed())
     processor.processChunk(finished())
     processor.processChunk({
       type: EventType.TOOL_CALL_START,
@@ -534,7 +543,7 @@ describe('StreamProcessor routed subagent host', () => {
   it('drops the interrupts of a waiting card that ends with an error', () => {
     const processor = new StreamProcessor()
     processor.processChunk(ev.runStarted())
-    processor.processChunk(started({ parentMessageId: 'assistant:run-1' }))
+    processor.processChunk(routed())
     processor.processChunk({
       type: EventType.SUBAGENT_FINISHED,
       subagentRunId: 'sub-1',
@@ -563,7 +572,7 @@ describe('StreamProcessor routed subagent host', () => {
   it('keeps the run of a card when a server echoes the chat', () => {
     const processor = new StreamProcessor()
     processor.processChunk(ev.runStarted('run-7'))
-    processor.processChunk(started({ parentMessageId: 'assistant:run-7' }))
+    processor.processChunk(routed('run-7'))
     processor.processChunk(finished())
     // A server sends the client's chat back while the run goes on.
     processor.processChunk({
@@ -583,7 +592,7 @@ describe('StreamProcessor routed subagent host', () => {
   it('keeps the cards in place of their text when a later snapshot holds the folded row', () => {
     const processor = new StreamProcessor()
     processor.processChunk(ev.runStarted('run-1'))
-    processor.processChunk(started({ parentMessageId: 'assistant:run-1' }))
+    processor.processChunk(routed())
     processor.processChunk(finished())
     processor.processChunk(ev.runFinished('stop', 'run-1'))
     processor.finalizeStream()
@@ -606,6 +615,41 @@ describe('StreamProcessor routed subagent host', () => {
 
     expect(assistants(processor)).toEqual([
       { id: 'assistant:run-1', parts: ['subagent'] },
+    ])
+  })
+
+  it("keeps a handoff's cards on main's answer when a later request's snapshot holds the stored host row", () => {
+    const processor = new StreamProcessor()
+    processor.processChunk(ev.runStarted('run-1'))
+    processor.processChunk(routed())
+    processor.processChunk(finished())
+    processor.processChunk(ev.textStart('answer'))
+    processor.processChunk(ev.textContent('Done', 'answer'))
+    processor.processChunk(ev.textEnd('answer'))
+    processor.processChunk(ev.runFinished('stop', 'run-1'))
+    processor.finalizeStream()
+    // The next request sends the stored thread. Its snapshot holds the
+    // routed run's host row, whose text is for the model.
+    processor.prepareAssistantMessage()
+    processor.processChunk(ev.runStarted('run-2'))
+    processor.processChunk({
+      type: EventType.MESSAGES_SNAPSHOT,
+      messages: [
+        {
+          id: 'assistant:run-1',
+          role: 'assistant',
+          content: 'researcher:\ndone',
+          metadata: {
+            tanstack: { runId: 'run-1', subagentText: ['researcher:\ndone'] },
+          },
+        },
+        { id: 'answer', role: 'assistant', content: 'Done' },
+      ],
+      timestamp: Date.now(),
+    })
+
+    expect(assistants(processor)).toEqual([
+      { id: 'answer', parts: ['subagent', 'text'] },
     ])
   })
 

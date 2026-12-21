@@ -1130,3 +1130,369 @@ oracleProperty<TimedHistory, TimesExpected>({
     },
   ],
 })
+
+const FOLDED =
+  "a snapshot row's folded card text leaves a message that shows its cards"
+
+/** The text chat() folded from a child's card into a row, for the model. */
+const FOLDED_TEXT = 'helper:\nNotes.'
+
+/** The id chat() gives a routed run's host message. */
+const HOST_ID = 'assistant:run-1'
+
+/** A snapshot row that holds folded card text (metadata.tanstack.subagentText). */
+interface FoldedHistory {
+  /** The row's own metadata. */
+  own: Own
+  /** What the processor already shows under the row's id: nothing, the
+   * message of a routed card, or a row of an earlier snapshot with other
+   * metadata of its own (a server that echoed the chat). */
+  live: 'none' | 'card' | 'row'
+  /** Where the folded text sits in the row: alone; after the row's own text
+   * in one string, as chat() folds it; in a text part of its own after the
+   * row's own text part; after a tool call; or nowhere, because an app
+   * edited the row after chat() folded it. */
+  shape: 'alone' | 'joined' | 'own part' | 'after call' | 'edited'
+}
+
+const foldedHistory: fc.Arbitrary<FoldedHistory> = fc.record({
+  own: ownMetadataOf,
+  live: fc.constantFrom('none' as const, 'card' as const, 'row' as const),
+  shape: fc.constantFrom(
+    'alone' as const,
+    'joined' as const,
+    'own part' as const,
+    'after call' as const,
+    'edited' as const,
+  ),
+})
+
+const FOLDED_STATES = [
+  'the message shows its card',
+  'no live message',
+  'an earlier snapshot showed the row with other metadata',
+  'the folded text alone',
+  "the folded text after the row's own text",
+  'the folded text in a part of its own',
+  'the folded text after a tool call',
+  'a mark whose text the row no longer holds',
+  'a folded row with its own metadata',
+  'a folded row with no own metadata',
+] as const
+
+function foldedStates(plan: FoldedHistory): Array<string> {
+  return [
+    plan.live === 'card'
+      ? FOLDED_STATES[0]
+      : plan.live === 'none'
+        ? FOLDED_STATES[1]
+        : FOLDED_STATES[2],
+    plan.shape === 'alone'
+      ? FOLDED_STATES[3]
+      : plan.shape === 'joined'
+        ? FOLDED_STATES[4]
+        : plan.shape === 'own part'
+          ? FOLDED_STATES[5]
+          : plan.shape === 'after call'
+            ? FOLDED_STATES[6]
+            : FOLDED_STATES[7],
+    plan.own === 'none' ? FOLDED_STATES[9] : FOLDED_STATES[8],
+  ]
+}
+
+interface FoldedExpected {
+  /** The text of each text part of the message, in order. */
+  texts: Array<string>
+  /** The row's own metadata; undefined when it is not judged. */
+  metadata?: Record<string, unknown>
+  judgesMetadata: boolean
+}
+
+/** The row's own text, beside the folded text. */
+const ownText = (plan: FoldedHistory) =>
+  plan.shape === 'alone' || plan.shape === 'after call' ? [] : ['Main']
+
+function foldedModel(plan: FoldedHistory): FoldedExpected {
+  // The client removes the folded text only from a message that still
+  // shows its cards (docs/protocol/metadata.md).
+  const texts =
+    plan.live === 'card' || plan.shape === 'edited'
+      ? ownText(plan)
+      : plan.shape === 'joined'
+        ? [`Main\n\n${FOLDED_TEXT}`]
+        : [...ownText(plan), FOLDED_TEXT]
+  // A row with no own metadata over a live message is the open question of
+  // the snapshot path; it is not judged.
+  const judgesMetadata = !(plan.live !== 'none' && plan.own === 'none')
+  const own = ownMetadata({ form: 'parts', slots: [], own: plan.own })
+  return { texts, ...(own && { metadata: own }), judgesMetadata }
+}
+
+function foldedRow(plan: FoldedHistory): WireMessage {
+  const own = ownMetadata({ form: 'parts', slots: [], own: plan.own })
+  const mark = plan.shape === 'joined' ? `\n\n${FOLDED_TEXT}` : FOLDED_TEXT
+  const metadata = {
+    ...(own?.app !== undefined && { app: own.app }),
+    tanstack: {
+      ...(own?.tanstack as object | undefined),
+      subagentText: [mark],
+    },
+  }
+  if (
+    plan.shape === 'alone' ||
+    plan.shape === 'joined' ||
+    plan.shape === 'edited'
+  )
+    return {
+      id: HOST_ID,
+      role: 'assistant',
+      content:
+        plan.shape === 'alone'
+          ? FOLDED_TEXT
+          : plan.shape === 'joined'
+            ? `Main${mark}`
+            : 'Main',
+      metadata,
+    }
+  // A UIMessage row, as a TanStack server echoes it.
+  const first: Array<MessagePart> =
+    plan.shape === 'own part'
+      ? [{ type: 'text', content: 'Main' }]
+      : [
+          {
+            type: 'tool-call',
+            id: 'call-1',
+            name: 'lookup',
+            arguments: '{}',
+            state: 'input-complete',
+          },
+        ]
+  return {
+    id: HOST_ID,
+    role: 'assistant',
+    parts: [...first, { type: 'text', content: FOLDED_TEXT }],
+    metadata,
+  } as WireMessage
+}
+
+function foldedDriver(
+  plan: FoldedHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+) {
+  const processor = new StreamProcessor()
+  try {
+    if (plan.live === 'row')
+      processor.processChunk({
+        type: EventType.MESSAGES_SNAPSHOT,
+        timestamp: 0,
+        messages: [
+          {
+            id: HOST_ID,
+            role: 'assistant',
+            content: 'Earlier',
+            metadata: { app: { source: 'live' } },
+          },
+        ],
+      })
+    if (plan.live === 'card') {
+      // A routed run: chat() names the card's message after the run and
+      // puts the router plan on the card.
+      const run = { runId: 'run-1', threadId: 'thread', timestamp: 0 }
+      processor.processChunk({ ...run, type: EventType.RUN_STARTED })
+      processor.processChunk({
+        type: EventType.SUBAGENT_STARTED,
+        subagentRunId: 'sa-1',
+        name: 'helper',
+        parentMessageId: HOST_ID,
+        metadata: {
+          tanstack: { subagentPlan: { steps: [{ names: ['helper'] }] } },
+        },
+        timestamp: 0,
+      })
+      processor.processChunk({
+        type: EventType.SUBAGENT_FINISHED,
+        subagentRunId: 'sa-1',
+        timestamp: 0,
+      })
+      processor.processChunk({ ...run, type: EventType.RUN_FINISHED })
+      processor.finalizeStream()
+    }
+    processor.processChunk({
+      type: EventType.MESSAGES_SNAPSHOT,
+      timestamp: 0,
+      messages: [foldedRow(plan)],
+    })
+  } catch (error) {
+    observe('snapshot error', errorText(error))
+    return
+  }
+  const message = processor.getMessages().find((m) => m.id === HOST_ID)
+  observe(
+    'folded message',
+    structuredClone({
+      texts: (message?.parts ?? []).flatMap((part) =>
+        part.type === 'text' ? [part.content] : [],
+      ),
+      metadata: message?.metadata,
+    }),
+  )
+}
+
+/** Metadata without the folded-text mark, which this law does not judge. */
+function withoutMark(metadata: unknown): unknown {
+  const value = plain(metadata) as Record<string, unknown> | undefined
+  if (value === undefined) return undefined
+  const tanstack = value.tanstack as Record<string, unknown> | undefined
+  if (tanstack === undefined || !('subagentText' in tanstack)) return value
+  const { subagentText: _mark, ...rest } = tanstack
+  return { ...value, tanstack: rest }
+}
+
+oracleProperty<FoldedHistory, FoldedExpected>({
+  id: 'chat-snapshot/folded-text',
+  law: {
+    statement:
+      "For every MESSAGES_SNAPSHOT row that holds text chat() folded from subagent cards (metadata.tanstack.subagentText), the live message loses that text when it still shows its cards, and keeps it otherwise; the rest of the row's text stays, and the message keeps the row's own metadata.",
+    authority:
+      "docs/protocol/metadata.md, Folded subagent text: metadata.tanstack.subagentText lists the text that came from subagent cards, for the model; in a MESSAGES_SNAPSHOT, the client removes that text from a message that still shows its cards. Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-21 (eighteenth round, D2): chat() marks text that came from folded subagent cards in snapshot rows, and the processor keeps the live cards there instead; D6: a snapshot row's own metadata shows on the live message.",
+    limits:
+      'One routed card, which a run of the same processor showed before the snapshot, or one row of an earlier snapshot with the same id. Whether the live message keeps the mark itself is not judged. A row with no own metadata over a live message is not judged for metadata: whether it keeps the live metadata is an open question.',
+  },
+  owns: [
+    'src/activities/chat/stream/processor.ts#withoutCardText',
+    // The snapshot path that applies the row over the live chat.
+    'src/activities/chat/stream/processor.ts#StreamProcessor.handleMessagesSnapshotEvent',
+  ],
+  histories: {
+    arbitrary: foldedHistory,
+    states: [...FOLDED_STATES],
+    runs: 40,
+    fixedSeeds: [20261221],
+    constructed: [
+      {
+        name: 'a folded row after its own text, over its card',
+        enters: [FOLDED_STATES[0], FOLDED_STATES[4], FOLDED_STATES[8]],
+        build: (): FoldedHistory => ({
+          own: 'both',
+          live: 'card',
+          shape: 'joined',
+        }),
+      },
+      {
+        // The row's own metadata replaces what the earlier row showed.
+        name: 'a folded row over an earlier row with other metadata',
+        enters: [FOLDED_STATES[2], FOLDED_STATES[4], FOLDED_STATES[8]],
+        build: (): FoldedHistory => ({
+          own: 'both',
+          live: 'row',
+          shape: 'joined',
+        }),
+      },
+      {
+        name: 'a folded row alone, with no live message',
+        enters: [FOLDED_STATES[1], FOLDED_STATES[3], FOLDED_STATES[9]],
+        build: (): FoldedHistory => ({
+          own: 'none',
+          live: 'none',
+          shape: 'alone',
+        }),
+      },
+      {
+        name: 'folded text in a part of its own, over its card',
+        enters: [FOLDED_STATES[0], FOLDED_STATES[5], FOLDED_STATES[8]],
+        build: (): FoldedHistory => ({
+          own: 'app',
+          live: 'card',
+          shape: 'own part',
+        }),
+      },
+      {
+        name: 'folded text after a tool call, over its card',
+        enters: [FOLDED_STATES[0], FOLDED_STATES[6], FOLDED_STATES[8]],
+        build: (): FoldedHistory => ({
+          own: 'tanstack',
+          live: 'card',
+          shape: 'after call',
+        }),
+      },
+      {
+        name: 'an edited row keeps its mark, over its card',
+        enters: [FOLDED_STATES[0], FOLDED_STATES[7], FOLDED_STATES[8]],
+        build: (): FoldedHistory => ({
+          own: 'app',
+          live: 'card',
+          shape: 'edited',
+        }),
+      },
+    ],
+  },
+  model: foldedModel,
+  driver: foldedDriver,
+  reached: (plan: FoldedHistory) => foldedStates(plan),
+  check: (_plan, observations, expected) => {
+    const error = seen(observations, 'snapshot error')
+    if (error)
+      return violation(
+        'snapshot error',
+        `the snapshot threw: ${String(error.value)}`,
+        FOLDED,
+      )
+    const shown = seen(observations, 'folded message')?.value as {
+      texts: Array<string>
+      metadata?: unknown
+    }
+    return (
+      differs(
+        'folded message',
+        FOLDED,
+        shown.texts,
+        expected.texts,
+        "the message's text is not the row's text as its cards show it",
+      ) ??
+      (expected.judgesMetadata
+        ? differs(
+            'folded message',
+            FOLDED,
+            withoutMark(shown.metadata),
+            expected.metadata,
+            "the message does not keep the row's own metadata",
+          )
+        : undefined) ??
+      pass
+    )
+  },
+  calibrations: [
+    {
+      name: 'the folded text stays beside the cards',
+      law: FOLDED,
+      history: {
+        constructed: 'a folded row after its own text, over its card',
+      },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === 'folded message'
+            ? {
+                ...o,
+                value: {
+                  ...(o.value as object),
+                  texts: [`Main\n\n${FOLDED_TEXT}`],
+                },
+              }
+            : o,
+        ),
+    },
+    {
+      name: "the message loses the row's own metadata",
+      law: FOLDED,
+      history: {
+        constructed: 'folded text in a part of its own, over its card',
+      },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === 'folded message'
+            ? { ...o, value: { ...(o.value as object), metadata: undefined } }
+            : o,
+        ),
+    },
+  ],
+})

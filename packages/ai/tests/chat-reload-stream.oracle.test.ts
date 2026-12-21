@@ -11,6 +11,8 @@
  * ctx.emitCustomEvent('ui-resource', value)     // → one part per key; none when malformed
  * processor.processChunk(foreignUiResource)     // → on the owner, else the active message, once per key
  * adapter chunk { subagentRunId }               // → never in the parent's own message
+ * await chat({ outputSchema })                  // → ctx.chunkIndex counts every chunk; a harness child's activity is recorded
+ * adapter RUN_FINISHED { runId: own }           // → names the run of the stream's RUN_STARTED
  * ```
  *
  * Why does a later model call's thinking open a message of its own? The
@@ -55,7 +57,13 @@
  * step event the first host saved before the next chunk: the second host
  * sends that step event again (waiting for the maintainer).
  */
+import fc from 'fast-check'
+import { z } from 'zod'
 import { differs, oracleProperty, pass, violation } from '@tanstack/oracles'
+import { chat } from '../src/activities/chat/index'
+import { EventType } from '../src/types'
+import type { AnyTextAdapter } from '../src/activities/chat/adapter'
+import type { StreamChunk } from '../src/types'
 import {
   CROWDED_CHAT_LIMIT,
   CHILD_ANSWER,
@@ -543,6 +551,9 @@ oracleProperty<History, Expected>({
     'src/activities/chat/index.ts#TextEngine.addTerminalAssistantMessages',
     // A harness child can run in the structured-output call too.
     'src/activities/chat/index.ts#TextEngine.runStructuredFinalization',
+    // The rows that the chat the client sends back makes, on the AG-UI
+    // wire too (D4).
+    'src/activities/chat/messages.ts#convertMessagesToModelMessages',
   ],
   ...reading('run errors', 'live chat', 'stored transcript', 'chat sent back'),
   histories: withHarnessFirst,
@@ -569,8 +580,16 @@ oracleProperty<History, Expected>({
       messages?: Chat
     }
     // The card stays on the message of the call that passed the child
-    // through, with that call's id.
-    const callMessage = harnessCallMessageId(plan)
+    // through, with that call's id: the id chat() stores for the call. In a
+    // run of one request, that is its first stored row (the first model
+    // call passes the child through).
+    const storedRows = (seen(observations, 'stored transcript')?.value ??
+      []) as Array<{ role: string; id?: string }>
+    const callMessage =
+      harnessCallMessageId(plan) ??
+      (plan.approval === null && plan.takeover === null && !lastCallFails(plan)
+        ? storedRows.find((row) => row.role === 'assistant')?.id
+        : undefined)
     const host = live.find((m) =>
       m.parts.some((part) => part.type === 'subagent'),
     )
@@ -719,6 +738,512 @@ oracleProperty<History, Expected>({
                     `"output":"${CHILD_ANSWER}"`,
                     '"output":null',
                   ),
+                ),
+              }
+            : o,
+        ),
+    },
+  ],
+})
+
+const PROMISED = 'a run that does not stream counts every chunk'
+
+/** A chat() run with an outputSchema that does not stream: chat() returns a
+ * Promise. The native structured call is the run's only model call. */
+interface PromisedRun {
+  /** A harness child that the adapter passes through before the answer: its
+   * text, and with `activity` also an activity snapshot. */
+  child: 'none' | 'text' | 'activity'
+  /** The JSON answer comes in this many text deltas. */
+  answerDeltas: number
+}
+
+interface PromisedExpected {
+  /** The chunks that middleware sees, in order. */
+  chunks: number
+  /** The run's activities hold the child's activity. */
+  activity: boolean
+}
+
+const promisedRun: fc.Arbitrary<PromisedRun> = fc.record({
+  child: fc.constantFrom('none' as const, 'text' as const, 'activity' as const),
+  answerDeltas: fc.integer({ min: 1, max: 3 }),
+})
+
+const PROMISED_STATES = [
+  'no harness child',
+  'a harness child with text',
+  'a harness child sends an activity',
+  'the answer comes in several deltas',
+] as const
+
+function promisedStates(plan: PromisedRun): Array<string> {
+  return [
+    ...(plan.child === 'none' ? [PROMISED_STATES[0]] : []),
+    ...(plan.child === 'text' ? [PROMISED_STATES[1]] : []),
+    ...(plan.child === 'activity' ? [PROMISED_STATES[2]] : []),
+    ...(plan.answerDeltas > 1 ? [PROMISED_STATES[3]] : []),
+  ]
+}
+
+const PROMISED_ANSWER = '{"a":1}'
+
+/** The child's activity, as the adapter sends it. */
+const CHILD_ACTIVITY = {
+  messageId: 'child-activity',
+  activityType: 'progress',
+  content: { done: 1 },
+}
+
+/** The events of the native structured call, as the adapter sends them. */
+function promisedScript(plan: PromisedRun): Array<StreamChunk> {
+  const at = { timestamp: 0 }
+  const child = { ...at, subagentRunId: 'sa-1' }
+  const childEvents: Array<StreamChunk> =
+    plan.child === 'none'
+      ? []
+      : [
+          { ...child, type: EventType.SUBAGENT_STARTED, name: 'helper' },
+          {
+            ...child,
+            type: EventType.TEXT_MESSAGE_START,
+            messageId: 'sa-msg',
+            role: 'assistant',
+          },
+          {
+            ...child,
+            type: EventType.TEXT_MESSAGE_CONTENT,
+            messageId: 'sa-msg',
+            delta: CHILD_TEXT,
+          },
+          { ...child, type: EventType.TEXT_MESSAGE_END, messageId: 'sa-msg' },
+          ...(plan.child === 'activity'
+            ? [
+                {
+                  ...child,
+                  type: EventType.ACTIVITY_SNAPSHOT,
+                  ...CHILD_ACTIVITY,
+                } satisfies StreamChunk,
+              ]
+            : []),
+          { ...child, type: EventType.SUBAGENT_FINISHED },
+        ]
+  // The answer's JSON, cut into deltas.
+  const cut = Math.ceil(PROMISED_ANSWER.length / plan.answerDeltas)
+  const deltas = Array.from({ length: plan.answerDeltas }, (_, i) =>
+    PROMISED_ANSWER.slice(i * cut, (i + 1) * cut),
+  )
+  return [
+    { ...at, type: EventType.RUN_STARTED, runId: 'run-1', threadId: 'desk' },
+    ...childEvents,
+    {
+      ...at,
+      type: EventType.TEXT_MESSAGE_START,
+      messageId: 'answer',
+      role: 'assistant',
+    },
+    ...deltas.map(
+      (delta): StreamChunk => ({
+        ...at,
+        type: EventType.TEXT_MESSAGE_CONTENT,
+        messageId: 'answer',
+        delta,
+      }),
+    ),
+    { ...at, type: EventType.TEXT_MESSAGE_END, messageId: 'answer' },
+    {
+      ...at,
+      type: EventType.CUSTOM,
+      name: 'structured-output.complete',
+      value: { object: { a: 1 }, raw: PROMISED_ANSWER },
+    },
+    {
+      ...at,
+      type: EventType.RUN_FINISHED,
+      runId: 'run-1',
+      threadId: 'desk',
+      finishReason: 'stop',
+    },
+  ]
+}
+
+/** A model whose native structured call plays the plan's script. */
+function promisedAdapter(plan: PromisedRun): AnyTextAdapter {
+  return {
+    kind: 'text',
+    name: 'promised',
+    model: 'test-model',
+    '~types': {
+      providerOptions: undefined,
+      inputModalities: undefined,
+      messageMetadataByModality: undefined,
+      toolCapabilities: undefined,
+      toolCallMetadata: undefined,
+      systemPromptMetadata: undefined,
+    },
+    chatStream: () => (async function* () {})(),
+    structuredOutput: async () => ({ data: {}, rawText: '{}' }),
+    structuredOutputStream: () =>
+      (async function* () {
+        await Promise.resolve()
+        yield* promisedScript(plan)
+      })(),
+  } satisfies AnyTextAdapter
+}
+
+function promisedModel(plan: PromisedRun): PromisedExpected {
+  return {
+    chunks: promisedScript(plan).length,
+    activity: plan.child === 'activity',
+  }
+}
+
+async function promisedDriver(
+  plan: PromisedRun,
+  observe: (checkpoint: string, value: unknown) => void,
+) {
+  const chunks: Array<{ type: string; chunkIndex: number }> = []
+  let activities: unknown = null
+  try {
+    const result = await chat({
+      adapter: promisedAdapter(plan),
+      threadId: 'desk',
+      runId: 'run-1',
+      messages: [{ role: 'user', content: 'Go' }],
+      outputSchema: z.object({ a: z.number() }),
+      middleware: [
+        {
+          name: 'recorder',
+          onChunk: (ctx, chunk) => {
+            chunks.push({ type: chunk.type, chunkIndex: ctx.chunkIndex })
+          },
+          onFinish: (ctx) => {
+            activities = JSON.parse(JSON.stringify(ctx.activities))
+          },
+        },
+      ],
+    })
+    observe('result', result)
+  } catch (error) {
+    observe('run error', error instanceof Error ? error.message : String(error))
+  }
+  observe('middleware chunks', chunks)
+  observe('activities', activities)
+}
+
+oracleProperty<PromisedRun, PromisedExpected>({
+  id: 'chat-reload/promised-chunk-index',
+  law: {
+    statement:
+      "For every chat() run with an outputSchema that does not stream (chat() returns a Promise), middleware sees each chunk of the run with ctx.chunkIndex the count of chunks the run sent before it (0, 1, 2, and so on), as in a streamed run, also the chunks of a harness child that the adapter passes through; and the run records that child's activity events (ctx.activities), as a streamed run does.",
+    authority:
+      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-21 (twentieth round): in a non-streamed outputSchema run, middleware sees every chunk with an increasing ctx.chunkIndex, and a harness child's activity events are recorded. docs/advanced/middleware-advanced.md: chunkIndex is how many chunks the run sent so far.",
+    limits:
+      "The native structured call is the run's only model call (no tools), so every chunk it sends goes out; it answers with valid JSON. The child sends one text message and at most one activity snapshot. A run with an agent loop before the structured call, and a failed or invalid answer, are not run.",
+  },
+  owns: ['src/activities/chat/index.ts#TextEngine.runStructuredFinalization'],
+  histories: {
+    arbitrary: promisedRun,
+    states: [...PROMISED_STATES],
+    runs: 15,
+    fixedSeeds: [20261221],
+    constructed: [
+      {
+        name: 'a harness child sends an activity before a cut answer',
+        enters: [PROMISED_STATES[2], PROMISED_STATES[3]],
+        build: (): PromisedRun => ({ child: 'activity', answerDeltas: 2 }),
+      },
+      {
+        name: 'a harness child sends text before the answer',
+        enters: [PROMISED_STATES[1]],
+        build: (): PromisedRun => ({ child: 'text', answerDeltas: 1 }),
+      },
+      {
+        name: 'the answer alone',
+        enters: [PROMISED_STATES[0]],
+        build: (): PromisedRun => ({ child: 'none', answerDeltas: 1 }),
+      },
+    ],
+  },
+  model: promisedModel,
+  driver: promisedDriver,
+  reached: (plan: PromisedRun) => promisedStates(plan),
+  check: (_plan, observations, expected) => {
+    const error = seen(observations, 'run error')
+    if (error)
+      return violation(
+        'run error',
+        `the run failed: ${String(error.value)}`,
+        PROMISED,
+      )
+    const chunks = (seen(observations, 'middleware chunks')?.value ??
+      []) as Array<{ type: string; chunkIndex: number }>
+    const counted = differs(
+      'middleware chunks',
+      PROMISED,
+      chunks.map((chunk) => chunk.chunkIndex),
+      Array.from({ length: expected.chunks }, (_, i) => i),
+      'middleware does not see each chunk with the count of the chunks before it',
+    )
+    if (counted) return counted
+    const activities = (seen(observations, 'activities')?.value ?? []) as Array<
+      Record<string, unknown>
+    >
+    const recorded = activities.some(
+      (activity) =>
+        activity.id === CHILD_ACTIVITY.messageId &&
+        activity.activityType === CHILD_ACTIVITY.activityType &&
+        JSON.stringify(activity.content) ===
+          JSON.stringify(CHILD_ACTIVITY.content) &&
+        activity.subagentRunId === 'sa-1',
+    )
+    return recorded === expected.activity
+      ? pass
+      : violation(
+          'activities',
+          expected.activity
+            ? `the run does not record the harness child's activity: ${JSON.stringify(activities)}`
+            : `the run records an activity that no child sent: ${JSON.stringify(activities)}`,
+          PROMISED,
+        )
+  },
+  calibrations: [
+    {
+      name: "the child's chunks are not counted",
+      law: PROMISED,
+      history: {
+        constructed: 'a harness child sends an activity before a cut answer',
+      },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === 'middleware chunks'
+            ? {
+                ...o,
+                value: (
+                  o.value as Array<{ type: string; chunkIndex: number }>
+                ).map((chunk) => ({ ...chunk, chunkIndex: 0 })),
+              }
+            : o,
+        ),
+    },
+    {
+      name: "the child's activity is not recorded",
+      law: PROMISED,
+      history: {
+        constructed: 'a harness child sends an activity before a cut answer',
+      },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === 'activities' ? { ...o, value: [] } : o,
+        ),
+    },
+  ],
+})
+
+const ONE_RUN_ID =
+  "every RUN_FINISHED names the run of the stream's RUN_STARTED"
+
+/** A run whose adapter sends no RUN_STARTED, so chat() sends the run's own. */
+interface NamedRun {
+  /** The model calls: a server tool call before the answer, or the answer alone. */
+  calls: 1 | 2
+  /** The run id that the adapter puts on each RUN_FINISHED: the request's, or one of its own for each call. */
+  names: 'request' | 'own'
+}
+
+const namedRun: fc.Arbitrary<NamedRun> = fc.record({
+  calls: fc.constantFrom(1 as const, 2 as const),
+  names: fc.constantFrom('request' as const, 'own' as const),
+})
+
+const NAMED_STATES = [
+  'the adapter names the request run',
+  'the adapter names a run of its own',
+  'a tool call before the answer',
+] as const
+
+const namedStates = (plan: NamedRun) => [
+  plan.names === 'own' ? NAMED_STATES[1] : NAMED_STATES[0],
+  ...(plan.calls === 2 ? [NAMED_STATES[2]] : []),
+]
+
+/** A model that sends no RUN_STARTED and names the run of each call's RUN_FINISHED as the plan says. */
+function namedAdapter(plan: NamedRun): AnyTextAdapter {
+  let call = 0
+  return {
+    kind: 'text',
+    name: 'named',
+    model: 'test-model',
+    '~types': {
+      providerOptions: undefined,
+      inputModalities: undefined,
+      messageMetadataByModality: undefined,
+      toolCapabilities: undefined,
+      toolCallMetadata: undefined,
+      systemPromptMetadata: undefined,
+    },
+    chatStream: (options) => {
+      const n = ++call
+      const at = { timestamp: 0 }
+      const runId = plan.names === 'own' ? `adapter-run-${n}` : options.runId
+      const asks = plan.calls === 2 && n === 1
+      const body: Array<StreamChunk> = asks
+        ? [
+            {
+              ...at,
+              type: EventType.TOOL_CALL_START,
+              toolCallId: 'call-1',
+              toolCallName: 'lookup',
+            },
+            {
+              ...at,
+              type: EventType.TOOL_CALL_ARGS,
+              toolCallId: 'call-1',
+              delta: '{}',
+            },
+            { ...at, type: EventType.TOOL_CALL_END, toolCallId: 'call-1' },
+          ]
+        : [
+            {
+              ...at,
+              type: EventType.TEXT_MESSAGE_START,
+              messageId: `answer-${n}`,
+              role: 'assistant',
+            },
+            {
+              ...at,
+              type: EventType.TEXT_MESSAGE_CONTENT,
+              messageId: `answer-${n}`,
+              delta: 'Done',
+            },
+            {
+              ...at,
+              type: EventType.TEXT_MESSAGE_END,
+              messageId: `answer-${n}`,
+            },
+          ]
+      return (async function* () {
+        await Promise.resolve()
+        yield* body
+        yield {
+          ...at,
+          type: EventType.RUN_FINISHED,
+          runId: runId ?? 'none',
+          threadId: options.threadId ?? 'desk',
+          finishReason: asks ? 'tool_calls' : 'stop',
+        }
+      })()
+    },
+    structuredOutput: async () => ({ data: {}, rawText: '{}' }),
+  } satisfies AnyTextAdapter
+}
+
+async function namedDriver(
+  plan: NamedRun,
+  observe: (checkpoint: string, value: unknown) => void,
+) {
+  const runs: Array<{ type: string; runId: string }> = []
+  try {
+    for await (const chunk of chat({
+      adapter: namedAdapter(plan),
+      threadId: 'desk',
+      runId: 'run-1',
+      messages: [{ role: 'user', content: 'Go' }],
+      tools: [
+        {
+          name: 'lookup',
+          description: 'Looks up',
+          execute: async () => 'found',
+        },
+      ],
+    })) {
+      if (
+        chunk.type === EventType.RUN_STARTED ||
+        chunk.type === EventType.RUN_FINISHED
+      )
+        runs.push({ type: chunk.type, runId: chunk.runId })
+    }
+  } catch (error) {
+    observe('run error', error instanceof Error ? error.message : String(error))
+  }
+  observe('run events', runs)
+}
+
+oracleProperty<NamedRun, { finishes: number }>({
+  id: 'chat-reload/run-finished-names-the-run',
+  law: {
+    statement:
+      "For every chat() run whose adapter sends no RUN_STARTED, the stream starts with the RUN_STARTED that chat() makes for the request's run, and each RUN_FINISHED of the stream names that run, also when the adapter names a run of its own.",
+    authority:
+      'docs/chat/stream-events.md: a run (runId) spans RUN_STARTED to RUN_FINISHED (or RUN_ERROR), and if the adapter does not send RUN_STARTED first, chat() sends its own.',
+    limits:
+      'One or two model calls; the first of two calls a server tool. An adapter that sends its own RUN_STARTED is not run: the stream then names the run that adapter starts.',
+  },
+  owns: ['src/activities/chat/index.ts#TextEngine.ofPublicRun'],
+  histories: {
+    arbitrary: namedRun,
+    states: [...NAMED_STATES],
+    runs: 10,
+    fixedSeeds: [20261221],
+    constructed: [
+      {
+        name: 'the adapter names its own run on each call',
+        enters: [NAMED_STATES[1], NAMED_STATES[2]],
+        build: (): NamedRun => ({ calls: 2, names: 'own' }),
+      },
+      {
+        name: 'the adapter names the request run',
+        enters: [NAMED_STATES[0]],
+        build: (): NamedRun => ({ calls: 1, names: 'request' }),
+      },
+    ],
+  },
+  model: (plan: NamedRun) => ({ finishes: plan.calls }),
+  driver: namedDriver,
+  reached: (plan: NamedRun) => namedStates(plan),
+  check: (_plan, observations, expected) => {
+    const error = seen(observations, 'run error')
+    if (error)
+      return violation(
+        'run error',
+        `the run failed: ${String(error.value)}`,
+        ONE_RUN_ID,
+      )
+    const runs = (seen(observations, 'run events')?.value ?? []) as Array<{
+      type: string
+      runId: string
+    }>
+    return (
+      differs(
+        'run events',
+        ONE_RUN_ID,
+        runs,
+        [
+          { type: EventType.RUN_STARTED, runId: 'run-1' },
+          ...Array.from({ length: expected.finishes }, () => ({
+            type: EventType.RUN_FINISHED,
+            runId: 'run-1',
+          })),
+        ],
+        "a RUN_FINISHED does not name the run of the stream's RUN_STARTED",
+      ) ?? pass
+    )
+  },
+  calibrations: [
+    {
+      name: "a RUN_FINISHED names the adapter's own run",
+      law: ONE_RUN_ID,
+      history: { constructed: 'the adapter names its own run on each call' },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === 'run events'
+            ? {
+                ...o,
+                value: (o.value as Array<{ type: string; runId: string }>).map(
+                  (event) =>
+                    event.type === EventType.RUN_FINISHED
+                      ? { ...event, runId: 'adapter-run-1' }
+                      : event,
                 ),
               }
             : o,

@@ -620,6 +620,30 @@ describe('persisted subagent cards', () => {
     ).toEqual([{ id: 'm1', parts: ['subagent', 'text'] }])
   })
 
+  it("shows a routed run's host message as live: the cards, without the folded text or its mark", async () => {
+    const persistence = memoryPersistence()
+    const { agent } = noteTaker()
+    await collect(
+      chat({
+        adapter: scriptedAdapter([]),
+        threadId: 'desk',
+        runId: 'run-1',
+        messages: [{ id: 'u1', role: 'user', content: 'Notes' }],
+        middleware: [withPersistence(persistence)],
+        subagents: { agents: [agent], router: () => 'writer' },
+      }),
+    )
+
+    const desk = await loadDesk(persistence)
+    const host = desk.messages.find(
+      (message) => message.id === 'assistant:run-1',
+    )
+    expect(host?.parts.map((part) => part.type)).toEqual(['subagent'])
+    // The mark (metadata.tanstack.subagentText) is for the model, as the
+    // text it marks. The live chat has neither.
+    expect(host?.metadata?.tanstack).not.toHaveProperty('subagentText')
+  })
+
   it('restores the description and the parent child of a nested card, without stored card data on its messages', async () => {
     const persistence = memoryPersistence()
     const inner = defineAgent({

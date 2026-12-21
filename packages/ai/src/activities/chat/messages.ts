@@ -181,7 +181,9 @@ function historyTextFromParts(parts: ReadonlyArray<MessagePart>): string {
       blocks.push(part.raw)
     } else if (
       part.type === 'subagent' &&
-      !isAdapterChild(part.subagent.metadata)
+      !isAdapterChild(part.subagent.metadata) &&
+      // A child that a tool call started reports through that call's result.
+      part.subagent.parentToolCallId === undefined
     ) {
       const nested = subagentHistoryText(part)
       if (nested !== '') blocks.push(nested)
@@ -276,10 +278,8 @@ export function convertMessagesToModelMessages(
               : block,
       },
       {
-        subagentText: [
-          ...(tanstackMetadata(host)?.subagentText ?? []),
-          Array.isArray(host.content) ? block : added,
-        ],
+        // For content that is no text, `added` is the block itself.
+        subagentText: [...(tanstackMetadata(host)?.subagentText ?? []), added],
       },
     )
   }

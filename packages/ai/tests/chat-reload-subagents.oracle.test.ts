@@ -112,6 +112,11 @@ interface NativeRun {
    * call of the tool that needs approval, so the second run ends on its
    * interrupt snapshot. */
   again: boolean
+  /** What the second message's request sends: the chat the client shows,
+   * that chat on the AG-UI wire (as a server reads a request body), or, for
+   * a server with a store, the stored thread (the first run's transcript,
+   * as onFinish gets it) and the user's message. */
+  againFrom?: 'chat' | 'wire' | 'stored'
   /** A store keeps the routed run: the middleware has the routed persistence
    * hooks, which a test double records. Only the store law sets it. */
   stores?: boolean
@@ -184,6 +189,11 @@ const wideExclusiveFields = {
   mainFails: fc.constant(false),
   echo: fc.boolean(),
   again: fc.boolean(),
+  againFrom: fc.constantFrom(
+    'chat' as const,
+    'wire' as const,
+    'stored' as const,
+  ),
   resumes: fc.boolean(),
 }
 
@@ -197,6 +207,11 @@ const wideHandoffFields = {
   mainFails: fc.boolean(),
   echo: fc.boolean(),
   again: fc.boolean(),
+  againFrom: fc.constantFrom(
+    'chat' as const,
+    'wire' as const,
+    'stored' as const,
+  ),
   resumes: fc.constant(false),
 }
 
@@ -234,6 +249,11 @@ const nativeRunWide: fc.Arbitrary<NativeRun> = fc.oneof(
     mainFails: fc.constant(false),
     echo: fc.boolean(),
     again: fc.boolean(),
+    againFrom: fc.constantFrom(
+      'chat' as const,
+      'wire' as const,
+      'stored' as const,
+    ),
     resumes: fc.constant(false),
   }),
 )
@@ -313,6 +333,8 @@ const WIDE_STATES = [
   'a server echoes the chat after agent tool results',
   "main's answer fails after a handoff",
   'the client approves a routed child, and the next request resumes the run',
+  'the second message goes to the stored thread of a routed run',
+  'the second message carries the chat on the AG-UI wire after a routed run',
 ] as const
 
 function nativeStates(plan: NativeRun): Array<string> {
@@ -363,6 +385,14 @@ function nativeStates(plan: NativeRun): Array<string> {
       : []),
     ...(mainFailsRun(plan) ? [WIDE_STATES[11]] : []),
     ...(resumesRun(plan) ? [WIDE_STATES[12]] : []),
+    ...(asksAgain(plan) &&
+    plan.againFrom === 'stored' &&
+    plan.strategy !== 'tool'
+      ? [WIDE_STATES[13]]
+      : []),
+    ...(asksAgain(plan) && plan.againFrom === 'wire' && plan.strategy !== 'tool'
+      ? [WIDE_STATES[14]]
+      : []),
   ]
 }
 
@@ -394,6 +424,9 @@ const nativeConstructed = [
       strategy: 'exclusive',
       children: [{ ...nativeAnswer, thinks: true, callsTool: true }],
       nested: true,
+      // The router starts the grandchild, not an agent tool call. The wide
+      // runs have no such key.
+      ...(g.nestsByTool === undefined ? {} : { nestsByTool: false }),
     }),
   },
   {
@@ -654,8 +687,40 @@ const wideConstructed = [
       resumes: false,
       echo: false,
       again: true,
+      againFrom: 'chat' as const,
     }),
   })),
+  ...(['exclusive', 'handoff'] as const).flatMap((strategy) =>
+    (['stored', 'wire'] as const).map((from) => ({
+      // The host row holds the children's text for the model (the stored
+      // host row, or the row chat() folds from the cards on the wire), and
+      // the card message that main's answer took over keeps its cards.
+      name:
+        from === 'stored'
+          ? `the user sends a second message to the stored thread of a ${strategy} run`
+          : `the user sends a second message on the AG-UI wire after a ${strategy} run`,
+      enters: [
+        strategy === 'exclusive' ? NATIVE_STATES[1] : NATIVE_STATES[0],
+        NATIVE_STATES[3],
+        WIDE_STATES[7],
+        from === 'stored' ? WIDE_STATES[13] : WIDE_STATES[14],
+      ],
+      build: (g: NativeRun): NativeRun => ({
+        ...g,
+        strategy,
+        children: [nativeAnswer, { ...nativeAnswer, thinks: true }],
+        nested: false,
+        mainText: 'Main',
+        split: false,
+        mainWaits: false,
+        mainFails: false,
+        resumes: false,
+        echo: false,
+        again: true,
+        againFrom: from,
+      }),
+    })),
+  ),
   {
     // The run fails after the other child finished.
     name: 'a routed child fails beside one that answers',
@@ -1478,7 +1543,20 @@ async function nativeDriver(
           adapter: main,
           threadId: 'desk',
           runId: 'run-2',
-          messages: processor.getMessages(),
+          messages:
+            plan.againFrom === 'stored'
+              ? [...transcript, { id: 'u2', role: 'user', content: 'Again' }]
+              : plan.againFrom === 'wire'
+                ? (
+                    await chatParamsFromRequestBody({
+                      threadId: 'desk',
+                      runId: 'run-2',
+                      messages: uiMessagesToWire(processor.getMessages()),
+                      tools: [],
+                      context: [],
+                    })
+                  ).messages
+                : processor.getMessages(),
           tools: [nativeApprove],
           subagents:
             plan.strategy === 'tool'
@@ -2192,7 +2270,8 @@ function hostRowVerdict(
       'stored host row',
       NATIVE_RESUME,
       host?.metadata,
-      { tanstack: { runId: NATIVE_RUN_ID } },
+      // Its whole text is folded card text, for the model.
+      { tanstack: { runId: NATIVE_RUN_ID, subagentText: [host?.text] } },
       'the stored host row is not the one of the run that started the children',
     ) ??
     (holdsTexts
@@ -2209,9 +2288,9 @@ oracleProperty<NativeRun, NativeExpected>({
   id: 'chat-reload/subagent-resume',
   law: {
     statement:
-      "For every routed chat() run that ends because a child waits for an approval, when the client approves each waiting call and the next request resumes the run with the chat the client shows: the router is not called again, each waiting child continues, so its card shows the tool result and the child's reply, and the stored host row keeps the id of the run that started the children (assistant:<that runId>, metadata.tanstack.runId) with each child's named text.",
+      "For every routed chat() run that ends because a child waits for an approval, when the client approves each waiting call and the next request resumes the run with the chat the client shows: the router is not called again, each waiting child continues, so its card shows the tool result and the child's reply, and the stored host row keeps the id of the run that started the children (assistant:<that runId>, metadata.tanstack.runId) with each child's named text, marked as folded card text (metadata.tanstack.subagentText).",
     authority:
-      'docs/chat/subagents.md: with a router, the resume uses the plan that the router picked in the first run and does not call the router again; after you approve, the card shows the tool result and the reply of the child. docs/tutorials/subagents-persisted.md: the live host message has the same id as the stored one, assistant:<runId>. index.ts runRoutedSubagents: a resume keeps the host row of the run that started the children. Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-21 (nineteenth round): resumed routed runs.',
+      'docs/chat/subagents.md: with a router, the resume uses the plan that the router picked in the first run and does not call the router again; after you approve, the card shows the tool result and the reply of the child. docs/tutorials/subagents-persisted.md: the live host message has the same id as the stored one, assistant:<runId>. index.ts runRoutedSubagents: a resume keeps the host row of the run that started the children. Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-21 (nineteenth round): resumed routed runs. 2026-12-21 (twentieth round): chat() marks the text of the stored host row as folded card text (metadata.tanstack.subagentText; docs/protocol/metadata.md, Folded subagent text).',
     limits:
       'Exclusive routed runs whose children answer or wait for an approval, with nothing that fails or waits for input; the client approves every waiting call in one request, which sends the chat the client shows (no store). A denied or cancelled resume, a resume with a store, and a resumed handoff are not run.',
   },
@@ -2685,17 +2764,24 @@ function assistantText(history: Array<ModelMessage>): string {
     .join('\n\n')
 }
 
-/** The named text block of each child that the parent's history holds. */
+/** A routed child routes to its grandchild, so the grandchild's text is
+ * the child's notes. */
+const routesToGrandchild = (plan: NativeRun) => plan.nested && !plan.nestsByTool
+
+/** The named text block of each child that the parent's history holds. A
+ * grandchild that the child's agent tool call started reports through that
+ * call's result, so the child's own text is its block. */
 function historyBlocks(plan: NativeRun): Array<string> {
   return plan.children.flatMap((child, i) => {
-    // No decision says whether the text of a grandchild that an agent tool
-    // call started joins the parent's history: it is not judged.
-    if (i === 0 && plan.nested && plan.nestsByTool) return []
-    if (i === 0 && plan.nested) return [`${nativeName(i)}-grand:\ndone`]
+    if (i === 0 && routesToGrandchild(plan))
+      return [`${nativeName(i)}-grand:\ndone`]
     const text = child.text.trim()
     return text === '' ? [] : [`${nativeName(i)}:\n${text}`]
   })
 }
+
+/** The name line of the grandchild that a child's agent tool call started. */
+const toolGrandchildName = `${nativeName(0)}-grand:\n`
 
 const NATIVE_HISTORY = "the parent's history holds the routed children's text"
 
@@ -2703,11 +2789,11 @@ oracleProperty<NativeRun, NativeExpected>({
   id: 'chat-reload/subagent-history-text',
   law: {
     statement:
-      "For every chat() run with native subagents, the routed run's stored host row (assistant:<runId>, metadata.tanstack.runId) holds each routed child's text under the child's name, and the chat the client sends back, as UI messages or on the AG-UI wire, gives the parent's model history the same named text; a child that an agent tool call started reports through its tool result, so its text is no block of an assistant message. The text of a harness child that a child's own adapter passes through (a card inside the child's card) is in neither.",
+      "For every chat() run with native subagents, the routed run's stored host row (assistant:<runId>, metadata.tanstack.runId) holds each routed child's text under the child's name, marked as folded card text (metadata.tanstack.subagentText), and the chat the client sends back, as UI messages or on the AG-UI wire, gives the parent's model history the same named text; a child that an agent tool call started reports through its tool result, so its text is no block of an assistant message, and the same holds for a grandchild that a routed child's agent tool call started: its text is in neither the stored row nor the parent's history. The text of a harness child that a child's own adapter passes through (a card inside the child's card) is in neither.",
     authority:
-      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-16: only native subagent cards become text in the parent's stored row; harness cards stay cards. docs/tutorials/subagents-persisted.md: the parent assistant message is assistant: plus the run id, metadata.tanstack.runId is that id, and the saved text is each child's name and notes. A child that a tool call started reports through the tool result. 2026-12-21 (eighteenth round): a harness card in the chat that the client sends back.",
+      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-16: only native subagent cards become text in the parent's stored row; harness cards stay cards. docs/tutorials/subagents-persisted.md: the parent assistant message is assistant: plus the run id, metadata.tanstack.runId is that id, and the saved text is each child's name and notes. A child that a tool call started reports through the tool result. 2026-12-21 (eighteenth round): a harness card in the chat that the client sends back. 2026-12-21 (twentieth round): a grandchild that a child starts with an agent tool call does not join the parent's history; it reports through the child's tool result; chat() marks the stored host row's text as folded card text (metadata.tanstack.subagentText; docs/protocol/metadata.md, Folded subagent text).",
     limits:
-      "Same runs as one run per stream with subagents. A nested child's block is checked by its own name only: the UI messages put it inside its parent child's block, the wire on the host message. A grandchild that a child's agent tool call starts is not judged for its block (no decision says whether its text joins the parent's history), but the history must still build. Children of the adapter are checked by the harness-child law (UI messages only).",
+      "Same runs as one run per stream with subagents. A routed grandchild's block is checked by its own name only: the UI messages put it inside its parent child's block, the wire on the host message. Children of the adapter are checked by the harness-child law (UI messages only).",
   },
   owns: [
     'src/activities/chat/messages.ts#convertMessagesToModelMessages',
@@ -2744,9 +2830,11 @@ oracleProperty<NativeRun, NativeExpected>({
         text: string
         metadata: unknown
       } | null
-      const own = blocks.filter((_, i) => !(i === 0 && plan.nested))
-      // With no nested child the row holds exactly the named texts.
-      const holdsTexts = plan.nested
+      const own = blocks.filter(
+        (_, i) => !(i === 0 && routesToGrandchild(plan)),
+      )
+      // With no routed grandchild the row holds exactly the named texts.
+      const holdsTexts = routesToGrandchild(plan)
         ? own.every((block) => host?.text.includes(block) === true)
         : host?.text === (own.join('\n\n') || 'Subagent finished.')
       const verdict =
@@ -2755,7 +2843,8 @@ oracleProperty<NativeRun, NativeExpected>({
           'stored host row',
           NATIVE_HISTORY,
           host?.metadata,
-          { tanstack: { runId: runIdOf(plan) } },
+          // Its whole text is folded card text, for the model.
+          { tanstack: { runId: runIdOf(plan), subagentText: [host?.text] } },
           'the stored host row does not name its run',
         ) ??
         (holdsTexts
@@ -2793,6 +2882,12 @@ oracleProperty<NativeRun, NativeExpected>({
           `the parent's history lacks ${JSON.stringify(missing)}`,
           NATIVE_HISTORY,
         )
+      if (plan.nested && plan.nestsByTool && text.includes(toolGrandchildName))
+        return violation(
+          checkpoint,
+          "the parent's history holds the text of a grandchild that a child's tool call started",
+          NATIVE_HISTORY,
+        )
     }
     return pass
   },
@@ -2804,6 +2899,21 @@ oracleProperty<NativeRun, NativeExpected>({
       corrupt: (trace) =>
         trace.map((o) =>
           o.checkpoint === 'history from wire' ? { ...o, value: '' } : o,
+        ),
+    },
+    {
+      // The server folds the tool-started grandchild into the child's notes.
+      name: "the history takes a tool-started grandchild's text",
+      law: NATIVE_HISTORY,
+      history: {
+        constructed:
+          'a routed child starts its grandchild with an agent tool call',
+      },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === 'history from wire'
+            ? { ...o, value: `${String(o.value)}\n\n${toolGrandchildName}done` }
+            : o,
         ),
     },
     {

@@ -528,13 +528,18 @@ oracleProperty<History, Expected>({
   id: 'chat-reload/denied-row-keeps-place',
   law: {
     statement:
-      "For every run that answers a call with a denied result while the request's rows hold an earlier row of that call, the stored row of the denied result keeps the earlier row's id and createdAt. This holds also when the earlier row is the denial reply of an older store, with no reply mark, and the request sends the denial as a resume entry.",
+      "For every run that answers a call with a denied result while the request's rows hold an earlier row of that call, the stored row of the denied result keeps the earlier row's id and createdAt. This holds also when the earlier row is the denial reply of an older store, with no reply mark, and the request sends the denial as a resume entry, and when the store keeps a stray row of another role that carries the call's id: that row is no answer and no result of the call. The stored row is the denied result the run writes, with its error text.",
     authority:
-      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-17 (seventeenth round): a denied or cut result keeps the earlier row's id and date. 2026-12-21 (eighteenth round): chat() reads a marked denial reply row sent without a resume entry as the user's answer. 2026-12-21 (nineteenth round): an unmarked denial row of an older store, with the denial in a resume entry. index.ts buildToolResultChunks: only a denied result or replaceExisting (the cut calls of an answer at the output limit) keeps the old message's fields.",
+      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-17 (seventeenth round): a denied or cut result keeps the earlier row's id and date. 2026-12-21 (eighteenth round): chat() reads a marked denial reply row sent without a resume entry as the user's answer. 2026-12-21 (nineteenth round): an unmarked denial row of an older store, with the denial in a resume entry. 2026-12-21 (twentieth round): a stored row of another role that carries a toolCallId (M2581). tool-result.ts isDenialReply: the denied result a run writes always has its error text. index.ts buildToolResultChunks: only a denied result or replaceExisting (the cut calls of an answer at the output limit) keeps the old message's fields.",
     limits:
       "The earlier row is the denial reply of a store that keeps the client's chat before the run, with an id and a time on each tool row. The earlier row of a cut call is the one chat() writes in the same run, with no id or time, so the cut half is not judged.",
   },
-  owns: ['src/activities/chat/index.ts#TextEngine.buildToolResultChunks'],
+  owns: [
+    'src/activities/chat/index.ts#TextEngine.buildToolResultChunks',
+    // A store that keeps the client's chat sends the answer as a marked
+    // reply row, with no resume entry.
+    'src/activities/chat/index.ts#TextEngine.extractClientStateFromOriginalMessages',
+  ],
   ...reading('run errors', 'stored rows after the store'),
   histories: withOldRows,
   check: (plan, observations, expected) => {
@@ -547,6 +552,7 @@ oracleProperty<History, Expected>({
       toolCallId?: string
       id?: string
       createdAt?: string
+      error?: string
       metadata?: { tanstack?: { approval?: { approved?: boolean } } }
     }>
     const row = rows.find(
@@ -560,9 +566,15 @@ oracleProperty<History, Expected>({
           id: row?.id,
           createdAt: row?.createdAt,
           approved: row?.metadata?.tanstack?.approval?.approved,
+          denied: row?.error !== undefined,
         },
-        { id: `stored-${GATE_CALL}`, createdAt: STORED_AT, approved: false },
-        "the denied result's row lost the id or time of the earlier row",
+        {
+          id: `stored-${GATE_CALL}`,
+          createdAt: STORED_AT,
+          approved: false,
+          denied: true,
+        },
+        "the denied result's row lost the id or time of the earlier row, or is no denied result",
       ) ?? pass
     )
   },

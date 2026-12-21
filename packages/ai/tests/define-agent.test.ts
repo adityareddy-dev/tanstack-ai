@@ -1262,6 +1262,23 @@ describe('chat({ subagents }) routed run lifecycle', () => {
   )
 
   it.each(['exclusive', 'handoff'] as const)(
+    "a %s run marks the host row's text as folded card text",
+    async (strategy) => {
+      // The live chat shows the cards. A snapshot of the stored thread
+      // drops the marked text from a message that still holds its cards.
+      const { stored } = await routedTurn(strategy)
+      const host = stored.find((m) => m.id === 'assistant:run-1') as
+        | { metadata?: { tanstack?: Record<string, unknown> } }
+        | undefined
+
+      expect(host?.metadata?.tanstack).toEqual({
+        runId: 'run-1',
+        subagentText: ['researcher:\nParis'],
+      })
+    },
+  )
+
+  it.each(['exclusive', 'handoff'] as const)(
     'a %s run sends one RUN_STARTED and one RUN_FINISHED',
     async (strategy) => {
       const { lifecycle } = await routedTurn(strategy)

@@ -285,6 +285,9 @@ oracleProperty<History, Expected>({
     // A client-answered run stores the conversion of the live chat: a
     // harness card stays a card, not text (decision, 2026-12-16).
     'src/activities/chat/messages.ts#historyTextFromParts',
+    // A store that keeps the client's chat sends the answer as a marked
+    // reply row, with no resume entry (decision, 2026-12-21).
+    'src/activities/chat/index.ts#TextEngine.extractClientStateFromOriginalMessages',
   ],
   ...reading(
     'run errors',

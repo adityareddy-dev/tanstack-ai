@@ -70,7 +70,11 @@ import {
 import { ImmediateStrategy } from './strategies'
 import { INTERRUPT_BINDING_METADATA_KEY } from '../../../interrupt-resume'
 import { EventType } from '../../../types'
-import { splitSubagentWire } from '../../../utilities/subagent-wire'
+import {
+  splitSubagentWire,
+  subagentHostMessageId,
+} from '../../../utilities/subagent-wire'
+import { planOf } from '../agents/turn'
 import type { SubagentWireGroup } from '../../../utilities/subagent-wire'
 import type { Message as AGUIMessage } from '@ag-ui/core'
 import type {
@@ -285,6 +289,21 @@ function withApprovalAnswers(messages: Array<UIMessage>): Array<UIMessage> {
 }
 
 /**
+ * The host row id that chat() gave a message of routed cards: a routed
+ * child's card has the router plan and names the run that started it. The
+ * parent's answer can take the message over, under its own id.
+ */
+function routedHostId(message: UIMessage): string | undefined {
+  for (const part of message.parts) {
+    if (part.type !== 'subagent') continue
+    const { parentRunId, metadata } = part.subagent
+    if (parentRunId !== undefined && planOf(metadata) !== undefined)
+      return subagentHostMessageId(parentRunId)
+  }
+  return undefined
+}
+
+/**
  * A snapshot row as the live chat shows it: when its message still holds its
  * subagent cards, the text that chat() folded from those cards
  * (metadata.tanstack.subagentText) is for the model, so the cards stay in
@@ -384,11 +403,6 @@ export class StreamProcessor {
    * reasoning or tool call) names the message, as chat() names that turn.
    */
   private readonly cardOpenedIds = new Set<string>()
-  /**
-   * A routed run's card message: its current id, and the host id chat()
-   * named it with. The parent's answer can take the message over.
-   */
-  private readonly cardHostIds = new Map<string, string>()
   // The messages each model call (run) wrote to, so its terminal event tags
   // only them. Messages written with no known run wait in the unassigned set.
   private readonly callMessageIds = new Map<string, Set<string>>()
@@ -1716,11 +1730,6 @@ export class StreamProcessor {
       this.cardOpenedIds.add(messageId)
       this.mergeMessageMetadata(messageId, undefined)
     }
-    if (!caller && chunk.parentMessageId !== undefined)
-      this.cardHostIds.set(
-        messageId,
-        this.cardHostIds.get(messageId) ?? messageId,
-      )
     // The run that started the child: the child that started it, or this
     // stream's run, which goes on after a tool turn's RUN_FINISHED.
     const streamRunId =
@@ -1888,11 +1897,6 @@ export class StreamProcessor {
    * `fromId` were added to it.
    */
   private renameMessage(fromId: string, toId: string, partOffset = 0): void {
-    const hostId = this.cardHostIds.get(fromId)
-    if (hostId !== undefined) {
-      this.cardHostIds.delete(fromId)
-      this.cardHostIds.set(toId, hostId)
-    }
     // Update the message's ID in the messages array
     this.messages = this.messages.map((msg) =>
       msg.id === fromId ? { ...msg, id: toId } : msg,
@@ -2155,9 +2159,14 @@ export class StreamProcessor {
   private takenOverHosts(messages: ReadonlyArray<UIMessage>) {
     const ids = new Set(messages.map((message) => message.id))
     return new Set(
-      [...this.cardHostIds].flatMap(([id, hostId]) =>
-        id !== hostId && ids.has(id) ? [hostId] : [],
-      ),
+      this.messages.flatMap((message) => {
+        const hostId = routedHostId(message)
+        return hostId !== undefined &&
+          hostId !== message.id &&
+          ids.has(message.id)
+          ? [hostId]
+          : []
+      }),
     )
   }
 
@@ -4074,17 +4083,18 @@ export class StreamProcessor {
    * stored host row shows it.
    */
   private restoreBlankCardHosts(): void {
-    for (const [id, hostId] of [...this.cardHostIds]) {
-      const message = this.messages.find((m) => m.id === id)
+    for (const message of [...this.messages]) {
+      const hostId = routedHostId(message)
       const isBlankAnswer =
-        id !== hostId &&
-        message?.parts.every(
+        hostId !== undefined &&
+        hostId !== message.id &&
+        message.parts.every(
           (part) =>
             part.type === 'subagent' ||
             (part.type === 'text' && part.content.trim() === ''),
-        ) === true
+        )
       if (!isBlankAnswer) continue
-      this.renameMessage(id, hostId)
+      this.renameMessage(message.id, hostId)
       this.messages = this.messages.map((m) => {
         if (m.id !== hostId) return m
         const { metadata: _answerCall, ...host } = m
@@ -4095,7 +4105,6 @@ export class StreamProcessor {
       })
       this.emitMessagesChange()
     }
-    this.cardHostIds.clear()
   }
 
   /**
@@ -4208,7 +4217,6 @@ export class StreamProcessor {
     this.activeRuns.clear()
     this.toolTurnRunId = undefined
     this.cardOpenedIds.clear()
-    this.cardHostIds.clear()
     this.toolCallToMessage.clear()
     this.structuredMessageIds.clear()
     this.structuredOutputUpdateBatches.clear()
