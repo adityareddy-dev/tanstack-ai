@@ -385,7 +385,7 @@ export function CleanupPanel() {
 
 While the child waits, its card has `status: 'suspended'` and `interruptIds`. After you approve, the card shows the tool result and the reply of the child. Client tools in a child work the same way.
 
-If a routed child fails while a sibling waits, `chat()` stops the sibling. Its card gets `status: 'error'` with the error `Stopped`, and loses its `interruptIds`. The run ends with the error of the failed child.
+If a routed child fails while a sibling waits, `chat()` stops the sibling. First, the waiting tool call of the sibling gets a cancelled result (`outcome: 'cancelled'`). Then its card gets `status: 'error'` with the error `Stopped`, and loses its `interruptIds`. The run ends with the error of the failed child.
 
 How the resume continues:
 

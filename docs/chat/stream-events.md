@@ -261,9 +261,14 @@ STEP_FINISHED         finishReason "stop"
 RUN_FINISHED          finishReason "stop"
 ```
 
-The rules:
+The rules for the start of a run:
 
-- The stream starts with one `RUN_STARTED`, before any message event. This is also true with `outputSchema`.
+- Every run starts with one `RUN_STARTED`, before any other event. This is also true with `outputSchema`.
+- A resumed request sends `RUN_STARTED` before the results of the calls that it answers.
+- If the adapter does not send `RUN_STARTED` first, `chat()` sends its own.
+
+The rules for steps:
+
 - `STEP_STARTED` comes before the first output event of a model call. A model call that fails before any output has no step.
 - `STEP_FINISHED` comes when the model call ends. Its `metadata.tanstack` has the `finishReason`, `model`, and `responseId` of that call.
 - The `RUN_FINISHED` of a subagent run does not end the step of the parent.
@@ -360,7 +365,7 @@ const { messages } = useChat({
 
 - The events of the child carry `subagentRunId`.
 - A child that waits for an interrupt ends with `SUBAGENT_FINISHED` and `outcome: { type: 'suspended' }`.
-- If a routed child fails, each sibling that waits gets `SUBAGENT_ERROR` with the message `Stopped`. Then the run ends with `RUN_ERROR`.
+- If a routed child fails, each sibling that waits is stopped. Its waiting tool call gets a cancelled `TOOL_CALL_RESULT`, then the sibling gets `SUBAGENT_ERROR` with the message `Stopped`. Then the run ends with `RUN_ERROR`.
 - In request messages, each message of the child carries `subagentRunId`.
 
 See [Subagents](./subagents).
