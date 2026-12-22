@@ -1013,6 +1013,9 @@ export const stopsAfterResume = (plan: History) =>
 export const joinsLate = (plan: History) =>
   plan.lateSnapshot && !lastCallFails(plan)
 
+/** Where an onStreamEnd fires that no chunk read fires: a stream's close. */
+export const STREAM_CLOSE = 'stream close'
+
 /** The loop-stopped stream end of a request that middleware ends comes
  * twice. */
 const replaysEnd = (plan: History) => plan.replaysEnd && stopsAfterResume(plan)
@@ -3777,11 +3780,17 @@ async function runAndReload(
       shownUi[id] = uiPartsOf(data(shown ?? []) as Chat)[id] ?? []
   }
   // onMessagesChange fires only on a change; onStreamEnd gets the last
-  // assistant message the chat shows.
+  // assistant message the chat shows, while the processor reads a chunk (by
+  // its type) or at a stream's close.
   let shownText = ''
   let unchangedChanges = 0
   const readsChanges = reads('unchanged changes')
-  const streamEnds: Array<{ id: string; lastShown: string | undefined }> = []
+  let firesAt = STREAM_CLOSE
+  const streamEnds: Array<{
+    id: string
+    lastShown: string | undefined
+    at: string
+  }> = []
   const processor = new StreamProcessor({
     events: {
       onMessagesChange: (messages) => {
@@ -3796,9 +3805,17 @@ async function runAndReload(
         streamEnds.push({
           id: message.id,
           lastShown: shown?.findLast((m) => m.role === 'assistant')?.id,
+          at: firesAt,
         }),
     },
   })
+  // The processor reads a chunk. Outside a read, only a stream's close fires
+  // onStreamEnd.
+  const feed = (chunk: StreamChunk) => {
+    firesAt = chunk.type
+    processor.processChunk(chunk)
+    firesAt = STREAM_CLOSE
+  }
   // A crowded chat: its messages hold the first tool call's id and the
   // numbered names after it, the prompt too.
   const crowded = plan.crowdedIds ? crowdedNames() : []
@@ -3947,7 +3964,7 @@ async function runAndReload(
       const repeats =
         (event === 'output' || event === 'event') && lifecycle.at(-1) === event
       if (!repeats) lifecycle.push(event)
-      processor.processChunk(chunk)
+      feed(chunk)
       if (chunk.type === 'TOOL_CALL_RESULT') showOutput(chunk.toolCallId)
       if (chunk.type === 'CUSTOM' && chunk.name === 'ui-resource')
         showUi(String(chunk.value?.toolCallId))
@@ -4178,12 +4195,11 @@ async function runAndReload(
     }
     // A stream end replayed after a reconnect: the same loop-stopped
     // RUN_FINISHED of the request that middleware ended, again.
-    if (replaysEnd(plan) && lastRunFinished !== undefined)
-      processor.processChunk(lastRunFinished)
+    if (replaysEnd(plan) && lastRunFinished !== undefined) feed(lastRunFinished)
     // A client that joins late gets the chat as a snapshot with no run open,
     // and then the stream ends.
     if (joinsLate(plan)) {
-      processor.processChunk({
+      feed({
         type: EventType.MESSAGES_SNAPSHOT,
         messages: uiMessagesToWire(processor.getMessages()),
         timestamp: 0,

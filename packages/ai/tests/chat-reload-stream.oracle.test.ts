@@ -7,7 +7,7 @@
  *
  * ```ts
  * chat({ outputSchema, stream: true })          // → RUN_STARTED first; one STEP_STARTED … STEP_FINISHED per model call
- * new StreamProcessor({ events })               // → onMessagesChange only on a change; onStreamEnd gets the last shown assistant message
+ * new StreamProcessor({ events })               // → onMessagesChange only on a change; onStreamEnd at the RUN_FINISHED that ends the run, with the last shown assistant message
  * ctx.emitCustomEvent('ui-resource', value)     // → one part per key; none when malformed
  * processor.processChunk(foreignUiResource)     // → on the owner, else the active message, once per key
  * adapter chunk { subagentRunId }               // → never in the parent's own message
@@ -32,7 +32,9 @@
  * stream is the event log the client reads, and a step that a stored chunk
  * opens or closes is stored too (`TextEngine.modelStep`). `onMessagesChange` fires only
  * on a change, and `onStreamEnd` fires once with the last assistant message
- * the chat shows, never a dropped blank one (decision, 2026-12-16). A
+ * the chat shows, never a dropped blank one (decision, 2026-12-16), while
+ * the processor reads the `RUN_FINISHED` that ends the run; a failed run
+ * ends at the stream close (decision, 2026-12-22). A
  * ui-resource emission shows as one part per key (tool call id, tool name,
  * uri) when it has the `UIResourcePart` shape of `docs/mcp/apps.md`, never
  * when malformed, live and after reload (decision, 2026-12-15). On a foreign
@@ -47,10 +49,13 @@
  * driver records the run and step events of the public stream (on a
  * takeover, of the log: a first host runs until the log holds a prefix of
  * its first model call, a second host replays it), the payloads
- * of the processor's events, the shown ui-resource parts after each
+ * of the processor's events, the chunk read or stream close where
+ * `onStreamEnd` fires, the shown ui-resource parts after each
  * emission, and a foreign stream fed to its own processor.
  *
- * Limits: only the last model call of a run fails. A foreign stream has one
+ * Limits: only the last model call of a run fails, and `chat()` hands a
+ * client tool call over with an interrupt, so no run ends on a tool turn
+ * that hands its calls to the client. A foreign stream has one
  * run with plain text messages and tool-call starts, and the warning is
  * counted, not read. One child run, in the first model call; its call of a
  * client tool is answered after the run. A takeover log never ends with a
@@ -78,6 +83,7 @@ import {
   seen,
   serverCallId,
   setupFailure,
+  STREAM_CLOSE,
   uiPartsOf,
   joinsLate,
   withHarnessFirst,
@@ -469,11 +475,12 @@ oracleProperty<History, Expected>({
   id: 'chat-reload/stream-end',
   law: {
     statement:
-      'For every chat() run, failed or not, StreamProcessor fires onMessagesChange only when the messages changed, and fires onStreamEnd exactly once with the last assistant message the chat shows whenever it shows one, never with a dropped one; it does not fire only when the chat shows no assistant message. This holds also when the client gets the stream end of a request that middleware ended after its resumed tools a second time (a replay after a reconnect). A late snapshot that comes after the run with no run open starts a stream of its own: its stream end fires onStreamEnd once more, with the last assistant message the snapshot shows.',
+      'For every chat() run, failed or not, StreamProcessor fires onMessagesChange only when the messages changed, and fires onStreamEnd exactly once with the last assistant message the chat shows whenever it shows one, never with a dropped one; it does not fire only when the chat shows no assistant message. It fires while the processor reads the RUN_FINISHED that ends the run (a stop, an interrupt, or a loop stop), not later at the stream close; a failed run (RUN_ERROR) and a tool turn that hands its calls to the client end at the stream close. This holds also when the client gets the stream end of a request that middleware ended after its resumed tools a second time (a replay after a reconnect). A late snapshot that comes after the run with no run open starts a stream of its own: its stream end fires onStreamEnd once more, at its close, with the last assistant message the snapshot shows.',
     authority:
-      'Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-16: onMessagesChange fires only when the messages changed; onStreamEnd fires exactly once with the last shown assistant message whenever one exists, and does not fire only when none is shown. 2026-12-21 (twenty-first round): a history where the same loop-stopped RUN_FINISHED reaches the processor twice, judged by this law; a history where a run ends, a late snapshot comes, and then the stream ends.',
+      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-16: onMessagesChange fires only when the messages changed; onStreamEnd fires exactly once with the last shown assistant message whenever one exists, and does not fire only when none is shown. 2026-12-21 (twenty-first round): a history where the same loop-stopped RUN_FINISHED reaches the processor twice, judged by this law; a history where a run ends, a late snapshot comes, and then the stream ends. 2026-12-22 (twenty-third round): onStreamEnd fires while the processor reads the RUN_FINISHED that ends the run (a stop, an interrupt, or a loop stop), not later at the stream close. A failed run (RUN_ERROR) and a tool turn that hands its calls to the client still end at the stream close. Authority: chat() ('A last one tells the client that the loop, not the model, ended the run') and ChatClient, which waits for onStreamEnd on subscribe/send sockets ('Subscribe/send sockets still wait for a request-ending terminal').",
     limits: [
       'Only the last model call of a run fails in these histories.',
+      'chat() hands a client tool call over with an interrupt, so no history ends on a tool turn that hands its calls to the client.',
       CROWDED_CHAT_LIMIT,
     ].join(' '),
   },
@@ -498,19 +505,25 @@ oracleProperty<History, Expected>({
     const ends = seen(observations, 'stream ends')?.value as Array<{
       id: string
       lastShown: string | undefined
+      at: string
     }>
     // Exactly once with the last assistant message the chat shows, both when
-    // it fires and at the end; never when the chat shows none. A late
-    // snapshot's stream reports once more.
+    // it fires and at the end; never when the chat shows none. It fires
+    // while the processor reads the RUN_FINISHED that ends the run; a failed
+    // run ends at the stream close. A late snapshot's stream reports once
+    // more, at its own close.
     const last = live.findLast((m) => m.role === 'assistant')?.id
-    const once = last === undefined ? [] : [{ id: last, lastShown: last }]
+    const end = (at: string) =>
+      last === undefined ? [] : [{ id: last, lastShown: last, at }]
+    const fails = expected.runErrors.length > 0
+    const own = end(fails ? STREAM_CLOSE : EventType.RUN_FINISHED)
     return (
       differs(
         'stream ends',
         STREAM_END,
         ends,
-        joinsLate(plan) ? [...once, ...once] : once,
-        'onStreamEnd did not fire once with the last shown assistant message',
+        joinsLate(plan) ? [...own, ...end(STREAM_CLOSE)] : own,
+        'onStreamEnd did not fire once, when the run ends, with the last shown assistant message',
       ) ?? pass
     )
   },
@@ -534,6 +547,25 @@ oracleProperty<History, Expected>({
         trace.map((o) =>
           o.checkpoint === 'stream ends'
             ? { ...o, value: [{ id: 'dropped', lastShown: 'dropped' }] }
+            : o,
+        ),
+    },
+    {
+      // The loop-stopped RUN_FINISHED read as a tool turn that waits for the
+      // stream close.
+      name: 'onStreamEnd waits for the stream close after a loop stop',
+      law: STREAM_END,
+      history: { constructed: 'the loop stops after a server round' },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === 'stream ends'
+            ? {
+                ...o,
+                value: (o.value as Array<object>).map((end) => ({
+                  ...end,
+                  at: STREAM_CLOSE,
+                })),
+              }
             : o,
         ),
     },
