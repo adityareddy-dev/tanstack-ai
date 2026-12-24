@@ -3758,12 +3758,13 @@ class TextEngine<
   /**
    * Each RUN_FINISHED and RUN_ERROR of the stream names the run of its one
    * RUN_STARTED. An adapter can name each call's run, and the structured
-   * finalization its own: the stream still has one run. A child's events
-   * keep their own run.
+   * finalization its own: the stream still has one run. A child's terminal
+   * events never get here: the adapter path drops them (isChildRunEvent) and
+   * a native subagent sends SUBAGENT_* events in their place.
    */
   private ofPublicRun<T extends StreamChunk>(chunk: T): T {
     const runId = this.publicRunId
-    if (runId === undefined || isSubagentChunk(chunk)) return chunk
+    if (runId === undefined) return chunk
     if (chunk.type === EventType.RUN_FINISHED)
       return chunk.runId === runId ? chunk : { ...chunk, runId }
     if (chunk.type !== EventType.RUN_ERROR) return chunk
