@@ -75,6 +75,7 @@ import {
   lastCallFails,
   model,
   noPartsUser,
+  emptyTextUser,
   reading,
   recordingOnly,
   REPLY_STATES,
@@ -436,9 +437,9 @@ oracleProperty<History, Expected>({
   id: 'chat-reload/user-content',
   law: {
     statement:
-      "For every chat the client sends back, as UI messages or on the AG-UI wire (the HTTP body that chatParamsFromRequestBody reads), the user's message reaches the model (and the stored row) with one text part as its string (null when empty), with several text parts or any media as parts, and with no parts as null.",
+      "For every chat the client sends back, as UI messages or on the AG-UI wire (the HTTP body that chatParamsFromRequestBody reads), the user's message reaches the model (and the stored row) with one text part as its string (null when empty), with several text parts or any media as parts, and with no parts as null. Empty text parts are dropped first.",
     authority:
-      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-15 (third round, B8): a text-only user message with more than one text part stays an array of text parts when it goes to the model; one text part still becomes a string. messages.ts userContent. 2026-12-21 (eighteenth round): the AG-UI wire form of the chat that the client sends back, the real HTTP path (D4); a user message with no parts reaches the model as content null, today's behaviour (D5). 2026-12-21 (nineteenth round): on the AG-UI wire too, where a user message with no parts goes as empty text.",
+      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-15 (third round, B8): a text-only user message with more than one text part stays an array of text parts when it goes to the model; one text part still becomes a string. messages.ts userContent. 2026-12-21 (eighteenth round): the AG-UI wire form of the chat that the client sends back, the real HTTP path (D4); a user message with no parts reaches the model as content null, today's behaviour (D5). 2026-12-21 (nineteenth round): on the AG-UI wire too, where a user message with no parts goes as empty text. messages.ts userContent: empty text parts are dropped, since Anthropic and Bedrock reject an empty text block.",
     limits:
       'The last user message of the chat only. Only this law runs the user message with no parts.',
   },
@@ -448,20 +449,26 @@ oracleProperty<History, Expected>({
   ],
   ...reading('run errors', 'chat user content', 'wire user content'),
   histories: {
-    ...enteringOnly('multimodal user message', 'a user message with no parts'),
+    ...enteringOnly(
+      'multimodal user message',
+      'a user message with no parts',
+      'a user message with an empty text part beside another part',
+    ),
     arbitrary: historyWithBareUser,
     constructed: [
       ...enteringOnly('multimodal user message').constructed,
       noPartsUser,
+      emptyTextUser,
     ],
   },
   check: (plan, observations, expected) => {
     const failed = setupFailure(observations, USER_CONTENT, expected)
     if (failed) return failed
-    const parts =
+    const parts = (
       typeof plan.user === 'string'
         ? [{ type: 'text', content: plan.user }]
         : plan.user
+    ).filter((p) => p.type !== 'text' || p.content !== '')
     const [first] = parts
     const owed =
       parts.length === 0

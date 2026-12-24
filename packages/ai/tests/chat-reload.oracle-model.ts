@@ -466,6 +466,9 @@ const jsonTextString = jsonValue.map(
 // or a tool result that is a ContentPart array.
 const TEXT_PART = { type: 'text', content: 'look' } satisfies ContentPart
 
+/** An empty text part: the model must never get it. */
+const EMPTY_TEXT = { type: 'text', content: '' } satisfies ContentPart
+
 const IMAGE_URL = {
   type: 'image',
   source: { type: 'url', value: 'https://example.com/a.png' },
@@ -492,6 +495,7 @@ const DOCUMENT_URL = {
 
 type UserPart =
   | typeof TEXT_PART
+  | typeof EMPTY_TEXT
   | typeof IMAGE_URL
   | typeof IMAGE_DATA
   | typeof AUDIO_DATA
@@ -784,7 +788,7 @@ export const historyWithStreamEnds: fc.Arbitrary<History> = fc.record({
 })
 
 /** The histories of the user-content law: also a user message with no
- * parts. */
+ * parts, and one with empty text parts. */
 export const historyWithBareUser: fc.Arbitrary<History> = fc.record({
   ...historyFields,
   user: fc.oneof(
@@ -792,6 +796,13 @@ export const historyWithBareUser: fc.Arbitrary<History> = fc.record({
     { arbitrary: contentParts, weight: 4 },
     {
       arbitrary: fc.array(fc.constant<UserPart>(TEXT_PART), { maxLength: 0 }),
+      weight: 1,
+    },
+    {
+      arbitrary: fc.array(
+        fc.constantFrom<UserPart>(EMPTY_TEXT, TEXT_PART, IMAGE_URL),
+        { minLength: 2, maxLength: 3 },
+      ),
       weight: 1,
     },
   ),
@@ -1235,6 +1246,7 @@ const STATES = [
   'the stream end of a request that middleware ends comes twice',
   'the user sends another message and the model answers blank',
   'the client fails a call beside the gate with an output',
+  'a user message with an empty text part beside another part',
 ] as const
 
 /** The client fails its call beside the gate, with or without an output. */
@@ -1290,6 +1302,12 @@ function reachedStates(planned: History): Array<string> {
   if (typeof plan.user !== 'string') states.push(STATES[16])
   if (Array.isArray(plan.user) && plan.user.length === 0)
     states.push(STATES[71])
+  if (
+    Array.isArray(plan.user) &&
+    plan.user.length > 1 &&
+    plan.user.some((p) => p.type === 'text' && p.content === '')
+  )
+    states.push(STATES[81])
   if (stopsAfterResume(plan)) states.push(STATES[72])
   if (hasHarnessChild(planned) && plan.harnessFirst) states.push(STATES[73])
   if (storesChat(planned) && plan.oldRows && plan.approval?.via === 'resume')
@@ -4695,6 +4713,9 @@ export function setupFailure(
 const CROWDED = STATES[41]
 /** A user message with no parts: only the user-content law runs it. */
 const NO_PARTS = STATES[71]
+/** A user message with an empty text part beside another part: only the
+ * user-content law runs it. */
+const EMPTY_BESIDE = STATES[81]
 /** Middleware that ends the run after the resumed tools: only reload
  * equals live runs it. */
 const STOPS_AFTER_RESUME = STATES[72]
@@ -4717,6 +4738,7 @@ const BLANK_TURN = STATES[79]
 /** The states only one law's own histories enter. */
 const ONE_LAW_STATES: ReadonlyArray<string> = [
   NO_PARTS,
+  EMPTY_BESIDE,
   STOPS_AFTER_RESUME,
   HARNESS_FIRST,
   OLD_ROWS,
@@ -4744,6 +4766,18 @@ export const noPartsUser = {
   build: (g: History): History => ({
     ...g,
     user: [],
+    ending: { ...g.ending, fails: false },
+  }),
+}
+
+/** The user-content law's own history: an empty text part before a text
+ * part, so the model gets one string. */
+export const emptyTextUser = {
+  name: 'a user message with an empty text part before a text part',
+  enters: [EMPTY_BESIDE],
+  build: (g: History): History => ({
+    ...g,
+    user: [EMPTY_TEXT, TEXT_PART],
     ending: { ...g.ending, fails: false },
   }),
 }
