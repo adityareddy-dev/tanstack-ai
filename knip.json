@@ -17,6 +17,7 @@
   ],
   "ignore": [
     "kiira.config.ts",
+    "**/vitest.oracle.config.ts",
     ".source/**",
     "scripts/**",
     "**/*.test-d.ts",
