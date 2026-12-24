@@ -5673,6 +5673,9 @@ class TextEngine<
       }
 
       if (isAdapterStep(raw) || isChildRunEvent(raw)) continue
+      // A structured stream that opens with an error or text still starts
+      // its run first, as streamModelResponse does.
+      if (this.finalStructuredOutput.yieldChunks) yield* this.startRun(raw)
       // A child's chunks go to its card, never into the structured answer:
       // they pass through, and nothing here reads them. A Promise caller
       // drops what the run yields, but the run still counts each chunk

@@ -173,6 +173,32 @@ describe('chat({ outputSchema, stream: true })', () => {
       expect(value.object).toEqual(validPerson)
     })
 
+    it('starts the run with RUN_STARTED when the provider stream opens with an error', async () => {
+      const adapter = makeAdapter({
+        structuredOutputStream: () =>
+          (async function* () {
+            yield {
+              type: EventType.RUN_ERROR,
+              message: 'auth failed',
+              timestamp: Date.now(),
+            } as StreamChunk
+          })(),
+      })
+
+      const chunks = await collectChunks(
+        chat({
+          threadId: 'thread-1',
+          adapter,
+          messages: [{ role: 'user', content: 'extract' }],
+          outputSchema: PersonSchema,
+          stream: true,
+        }),
+      )
+
+      expect(chunks[0]?.type).toBe(EventType.RUN_STARTED)
+      expect(chunks.some((c) => c.type === EventType.RUN_ERROR)).toBe(true)
+    })
+
     it('ends with RUN_ERROR, the code, and the raw text when the value fails the schema', async () => {
       const invalidObject = { name: 'X', email: 'not-an-email' }
       const raw = JSON.stringify(invalidObject)

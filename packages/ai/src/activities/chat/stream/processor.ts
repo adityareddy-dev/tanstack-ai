@@ -451,6 +451,10 @@ export class StreamProcessor {
   private hasError = false
   private isDone = false
   private streamEndEmitted = false
+  // The messages as they were when the current run started. The blank sweep
+  // and the stream end act only on messages the run wrote: new ones, or ones
+  // it changed. See wroteThisRun().
+  private runStartMessages = new Map<string, UIMessage>()
 
   // Recording
   private recording: ChunkRecording | null = null
@@ -470,6 +474,24 @@ export class StreamProcessor {
     if (options.initialMessages) {
       this.messages = [...options.initialMessages]
     }
+    this.markRunStart()
+  }
+
+  private markRunStart(): void {
+    this.runStartMessages = new Map(this.messages.map((m) => [m.id, m]))
+  }
+
+  /**
+   * Whether the current run created or changed this message. Updates replace
+   * a changed message object and keep the others, so an unchanged reference
+   * is a message from before the run. A snapshot sends new objects, so one
+   * that equals the message from before the run is not a write either.
+   */
+  private wroteThisRun(message: UIMessage): boolean {
+    const before = this.runStartMessages.get(message.id)
+    if (before === undefined) return true
+    if (before === message) return false
+    return JSON.stringify(before) !== JSON.stringify(message)
   }
 
   // ============================================
@@ -1821,8 +1843,7 @@ export class StreamProcessor {
       }
       patch(next.subagent)
       // A card is plain data: a patch that leaves it equal is no change.
-      if (JSON.stringify(next.subagent) === JSON.stringify(part.subagent))
-        return message
+      if (sameCard(next.subagent, part.subagent)) return message
       const parts = [...message.parts]
       parts[index] = next
       return { ...message, parts }
@@ -3108,6 +3129,7 @@ export class StreamProcessor {
       // A new run owes its own stream end. A client that only watches never
       // resets between runs, so without this only its first run would end.
       this.streamEndEmitted = false
+      this.markRunStart()
     }
     this.toolTurnRunId = undefined
     this.activeRuns.add(chunk.runId)
@@ -4068,7 +4090,12 @@ export class StreamProcessor {
     // Preserve the messages on errors so the UI can show error state.
     const blankIds = new Set(
       this.messages
-        .filter((m) => m.role === 'assistant' && isWhitespaceOnlyMessage(m))
+        .filter(
+          (m) =>
+            m.role === 'assistant' &&
+            isWhitespaceOnlyMessage(m) &&
+            this.wroteThisRun(m),
+        )
         .map((m) => m.id),
     )
     if (blankIds.size > 0 && !this.hasError) {
@@ -4093,6 +4120,7 @@ export class StreamProcessor {
    */
   private restoreBlankCardHosts(): void {
     for (const message of [...this.messages]) {
+      if (!this.wroteThisRun(message)) continue
       const hostId = routedHostId(message)
       const isBlankAnswer =
         hostId !== undefined &&
@@ -4239,6 +4267,7 @@ export class StreamProcessor {
     this.hasError = false
     this.isDone = false
     this.streamEndEmitted = false
+    this.markRunStart()
     this.chunkStrategy.reset?.()
   }
 
@@ -4278,4 +4307,25 @@ export function createReplayStream(
       }
     },
   }
+}
+
+/**
+ * Whether two cards hold equal data. Shared references end the walk early, so
+ * a long child transcript costs a walk down its changed messages only, not a
+ * serialisation of the whole card per chunk.
+ */
+function sameCard(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (typeof a !== 'object' || typeof b !== 'object' || !a || !b) return false
+  if (Array.isArray(a) !== Array.isArray(b)) return false
+  const keys = Object.keys(a)
+  if (keys.length !== Object.keys(b).length) return false
+  return keys.every(
+    (key) =>
+      Object.hasOwn(b, key) &&
+      sameCard(
+        (a as Record<string, unknown>)[key],
+        (b as Record<string, unknown>)[key],
+      ),
+  )
 }

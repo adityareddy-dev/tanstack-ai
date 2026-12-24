@@ -286,7 +286,9 @@ optimization project.
 
 <!-- END @tanstack/oracles -->
 
-CI runs the full gap check in the `oracles` job of `.source/workflows/pr.ts`.
-The job fails when a law fails or when the check finds a gap. On your machine,
+On a pull request, the `oracles` job of `.source/workflows/pr.ts` checks only
+the owned lines the pull request changes (`--diff-base`). The
+`oracles-sweep` workflow checks every owned line on each push to `main`. Both
+fail when a law fails or when the check finds a gap. On your machine,
 run a targeted check: add `--only <id>` to check one gap again, or
 `--diff-base origin/main` to check only the lines you changed.

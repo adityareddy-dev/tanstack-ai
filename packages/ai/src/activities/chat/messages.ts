@@ -140,11 +140,13 @@ function collapseContentParts(
 /**
  * User content for the model: one text part becomes its string (null when
  * empty). Several text parts, or any media, stay parts, so a reload shows
- * the same parts.
+ * the same parts. Empty text parts are dropped: Anthropic and Bedrock reject
+ * an empty text block.
  */
 function userContent(
-  parts: Array<ContentPart>,
+  allParts: Array<ContentPart>,
 ): string | null | Array<ContentPart> {
+  const parts = allParts.filter((p) => p.type !== 'text' || p.content !== '')
   const [first] = parts
   if (first?.type === 'text' && parts.length === 1) return first.content || null
   return parts.length > 0 ? parts : null

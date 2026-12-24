@@ -123,6 +123,19 @@ describe('Message Converters', () => {
       ])
     })
 
+    it('drops empty user text parts, which providers reject', () => {
+      const result = uiMessageToModelMessages({
+        id: 'msg-1',
+        role: 'user',
+        parts: [
+          { type: 'text', content: 'Hi' },
+          { type: 'text', content: '' },
+        ],
+      })
+
+      expect(result).toEqual([{ id: 'msg-1', role: 'user', content: 'Hi' }])
+    })
+
     it('should convert multimodal message with image to ContentPart array', () => {
       const uiMessage: UIMessage = {
         id: 'msg-1',

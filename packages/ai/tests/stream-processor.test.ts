@@ -8394,4 +8394,38 @@ describe('StreamProcessor', () => {
       expect((textPart as { content: string }).content).toBe('resumed')
     })
   })
+
+  describe('end of run acts only on messages the run wrote', () => {
+    const user = (id: string): UIMessage => ({
+      id,
+      role: 'user',
+      parts: [{ type: 'text', content: 'q' }],
+    })
+    const assistant = (id: string, content: string): UIMessage => ({
+      id,
+      role: 'assistant',
+      parts: [{ type: 'text', content }],
+    })
+
+    it('keeps a blank assistant message from before the run', async () => {
+      const processor = new StreamProcessor({
+        initialMessages: [user('u1'), assistant('a-old', '\n'), user('u2')],
+      })
+      await processor.process(
+        streamOf(
+          ev.runStarted('r1'),
+          ev.textStart('a-new'),
+          ev.textContent('hello', 'a-new'),
+          ev.textEnd('a-new'),
+          ev.runFinished('stop', 'r1'),
+        ),
+      )
+      expect(processor.getMessages().map((m) => m.id)).toEqual([
+        'u1',
+        'a-old',
+        'u2',
+        'a-new',
+      ])
+    })
+  })
 })
