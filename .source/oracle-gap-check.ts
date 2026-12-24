@@ -15,7 +15,9 @@
 //
 // With ORACLE_BASE set (a pull request), a package that the pull request does not affect is skipped, and only the
 // mutants on lines changed since the merge base with ORACLE_BASE are judged (--diff-base): a full check of every
-// owned line takes longer than a pull request job can run. Without it (a push to main), every owned line is judged.
+// owned line takes longer than a pull request job can run. On a pull request the check also stops at the first gap
+// line (oracle-gaps has no flag for it): a gap is final for its mutant, and the rest only lengthens a failing job.
+// Without ORACLE_BASE (a push to main), every owned line is judged and the full report prints.
 export const oracleGapCheck = `
 set -o pipefail
 failed=0
@@ -38,8 +40,33 @@ check() {
   fi
   pnpm exec nx run-many -t build --projects="$deps"
   log=$(mktemp)
+  fifo=$(mktemp -u)
+  mkfifo "$fifo"
   code=0
-  NODE_OPTIONS=--max-old-space-size=24576 pnpm exec oracle-gaps --package "$dir" --source "$sources" --config vitest.oracle.config.ts --seed 1 --contexts 1 $diff 2>&1 | tee "$log" || code=$?
+  stopped=
+  # Its own process group (set -m), so a kill reaches pnpm's node child too.
+  set -m
+  NODE_OPTIONS=--max-old-space-size=24576 pnpm exec oracle-gaps --package "$dir" --source "$sources" --config vitest.oracle.config.ts --seed 1 --contexts 1 $diff >"$fifo" 2>&1 &
+  pid=$!
+  set +m
+  while IFS= read -r line; do
+    printf '%s\n' "$line" | tee -a "$log"
+    case "$line" in
+      "oracle-gaps: gap "*)
+        if [ -n "\${ORACLE_BASE:-}" ] && [ -z "$stopped" ]; then
+          stopped=1
+          kill -TERM -- "-$pid" 2>/dev/null || true
+        fi
+        ;;
+    esac
+  done <"$fifo"
+  wait "$pid" || code=$?
+  rm -f "$fifo"
+  if [ -n "$stopped" ]; then
+    echo "$project: stopped at the first gap (above). Rerun it with --only <id>; the full report comes when no gap is left."
+    failed=1
+    return 0
+  fi
   last=$(grep '^oracle-gaps: done ' "$log" | tail -n 1 || true)
   report=$(echo "$last" | sed -n 's/.*, report //p')
   if [ -n "$report" ] && [ -f "$report" ]; then cat "$report"; fi
