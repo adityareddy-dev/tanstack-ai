@@ -492,8 +492,8 @@ export class StreamProcessor {
    */
   private wroteThisTurn(message: UIMessage): boolean {
     const before = this.settledMessages.get(message.id)
-    if (before === undefined) return true
     if (before === message) return false
+    // A new message has no settled form: undefined never equals its JSON.
     return JSON.stringify(before) !== JSON.stringify(message)
   }
 
