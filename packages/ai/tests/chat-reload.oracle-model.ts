@@ -324,9 +324,11 @@ export interface History {
    * and the model answers it with only blank text, which the chat drops:
    * that request writes no assistant message. */
   blankTurn: boolean
-  /** Before that blank answer, the chat reopens: a new processor gets the
-   * messages as initialMessages, as ChatClient does with saved state. */
-  reopens: boolean
+  /** Before that blank answer, the chat reopens in a new processor, as
+   * ChatClient does with saved state: the messages as initialMessages, a
+   * saved copy through setMessages, or a saved copy as an older page through
+   * prependMessages. */
+  reopens: Reopen
 }
 
 /** The user's answer to the gate call's approval, and the value the gate
@@ -746,7 +748,7 @@ const historyFields = {
   lateSnapshot: fc.constant(false),
   replaysEnd: fc.constant(false),
   blankTurn: fc.constant(false),
-  reopens: fc.constant(false),
+  reopens: fc.constant<Reopen>('no'),
   approval: approvals(ASIDES),
 }
 
@@ -781,6 +783,14 @@ export const historyStoppingAfterResume: fc.Arbitrary<History> = fc.record({
   approval: approvals([...ASIDES, 'client later']),
 })
 
+type Reopen = 'no' | 'initialMessages' | 'setMessages' | 'prependMessages'
+const REOPENS = [
+  'no',
+  'initialMessages',
+  'setMessages',
+  'prependMessages',
+] as const satisfies ReadonlyArray<Reopen>
+
 /** The histories of the stream-end law: also a late snapshot after the
  * run, and a stream end that comes twice, after middleware that ends the
  * request after its resumed tools. */
@@ -790,7 +800,7 @@ export const historyWithStreamEnds: fc.Arbitrary<History> = fc.record({
   lateSnapshot: fc.boolean(),
   replaysEnd: fc.boolean(),
   blankTurn: fc.boolean(),
-  reopens: fc.boolean(),
+  reopens: fc.constantFrom(...REOPENS),
 })
 
 /** The histories of the user-content law: also a user message with no
@@ -1253,7 +1263,9 @@ const STATES = [
   'the user sends another message and the model answers blank',
   'the client fails a call beside the gate with an output',
   'a user message with an empty text part beside another part',
-  'the chat reopens from its messages, then the model answers blank',
+  'the chat reopens from initialMessages, then the model answers blank',
+  'the chat reopens through setMessages, then the model answers blank',
+  'the chat reopens as an older page, then the model answers blank',
 ] as const
 
 /** The client fails its call beside the gate, with or without an output. */
@@ -1323,7 +1335,11 @@ function reachedStates(planned: History): Array<string> {
   if (joinsLate(plan)) states.push(STATES[77])
   if (replaysEnd(plan)) states.push(STATES[78])
   if (takesBlankTurn(plan)) states.push(STATES[79])
-  if (takesBlankTurn(plan) && plan.reopens) states.push(STATES[82])
+  if (takesBlankTurn(plan)) {
+    if (plan.reopens === 'initialMessages') states.push(STATES[82])
+    if (plan.reopens === 'setMessages') states.push(STATES[83])
+    if (plan.reopens === 'prependMessages') states.push(STATES[84])
+  }
   if (
     planned.approval?.aside === 'client later' &&
     planned.approval.via === 'messages'
@@ -4297,11 +4313,17 @@ async function runAndReload(
     if (takesBlankTurn(plan)) {
       // The chat reopens: a new processor loads the messages, a load and not
       // a turn.
-      if (plan.reopens)
-        processor = new StreamProcessor({
-          events,
-          initialMessages: processor.getMessages(),
-        })
+      const saved = processor.getMessages()
+      // A reopened chat is a new view: its first load is a change.
+      if (plan.reopens !== 'no') shownText = ''
+      if (plan.reopens === 'initialMessages')
+        processor = new StreamProcessor({ events, initialMessages: saved })
+      else if (plan.reopens !== 'no') {
+        processor = new StreamProcessor({ events })
+        if (plan.reopens === 'setMessages')
+          processor.setMessages(structuredClone(saved))
+        else processor.prependMessages(structuredClone(saved))
+      }
       processor.addUserMessage('again')
       processor.prepareAssistantMessage()
       streamEnds.length = 0
@@ -4749,8 +4771,9 @@ const LATE_SNAPSHOT = STATES[77]
 const REPLAYED_END = STATES[78]
 /** A blank answer to a later message: only the stream-end law runs it. */
 const BLANK_TURN = STATES[79]
-/** The chat reopens before a blank answer: only the stream-end law runs it. */
-const REOPENED = STATES[82]
+/** The chat reopens before a blank answer, one state for each way it
+ * loads: only the stream-end law runs them. */
+const REOPENED = [STATES[82], STATES[83], STATES[84]] as const
 /** The states only one law's own histories enter. */
 const ONE_LAW_STATES: ReadonlyArray<string> = [
   NO_PARTS,
@@ -4763,7 +4786,7 @@ const ONE_LAW_STATES: ReadonlyArray<string> = [
   LATE_SNAPSHOT,
   REPLAYED_END,
   BLANK_TURN,
-  REOPENED,
+  ...REOPENED,
 ]
 
 const history$ = {
@@ -4991,7 +5014,7 @@ export const withStreamEnds = {
     LATE_SNAPSHOT,
     REPLAYED_END,
     BLANK_TURN,
-    REOPENED,
+    ...REOPENED,
   ],
   measured: [
     CROWDED,
@@ -5000,7 +5023,7 @@ export const withStreamEnds = {
         state !== LATE_SNAPSHOT &&
         state !== REPLAYED_END &&
         state !== BLANK_TURN &&
-        state !== REOPENED,
+        !(REOPENED as ReadonlyArray<string>).includes(state),
     ),
   ],
   constructed: [
@@ -5011,7 +5034,7 @@ export const withStreamEnds = {
         lateSnapshot: false,
         replaysEnd: false,
         blankTurn: false,
-        reopens: false,
+        reopens: 'no',
       }),
     })),
     {
@@ -5034,12 +5057,12 @@ export const withStreamEnds = {
         lateSnapshot: false,
         replaysEnd: false,
         blankTurn: true,
-        reopens: false,
+        reopens: 'no',
       }),
     },
     {
-      name: 'the chat reopens from its messages, then the model answers blank',
-      enters: [BLANK_TURN, REOPENED],
+      name: 'the chat reopens from initialMessages, then the model answers blank',
+      enters: [BLANK_TURN, REOPENED[0]],
       build: (g: History): History => ({
         ...g,
         ending: plainAnswer,
@@ -5048,7 +5071,35 @@ export const withStreamEnds = {
         lateSnapshot: false,
         replaysEnd: false,
         blankTurn: true,
-        reopens: true,
+        reopens: 'initialMessages',
+      }),
+    },
+    {
+      name: 'the chat reopens through setMessages, then the model answers blank',
+      enters: [BLANK_TURN, REOPENED[1]],
+      build: (g: History): History => ({
+        ...g,
+        ending: plainAnswer,
+        approval: null,
+        harnessChild: 'none',
+        lateSnapshot: false,
+        replaysEnd: false,
+        blankTurn: true,
+        reopens: 'setMessages',
+      }),
+    },
+    {
+      name: 'the chat reopens as an older page, then the model answers blank',
+      enters: [BLANK_TURN, REOPENED[2]],
+      build: (g: History): History => ({
+        ...g,
+        ending: plainAnswer,
+        approval: null,
+        harnessChild: 'none',
+        lateSnapshot: false,
+        replaysEnd: false,
+        blankTurn: true,
+        reopens: 'prependMessages',
       }),
     },
     {
