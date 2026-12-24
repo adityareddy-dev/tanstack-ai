@@ -9,9 +9,14 @@ import type {
   SubagentPart,
   UIMessage,
 } from '@tanstack/ai'
-import { memoryPersistence, reconstructChat, withPersistence } from '../src'
+import {
+  defineMessageStore,
+  memoryPersistence,
+  reconstructChat,
+  withPersistence,
+} from '../src'
 import { createSubagentRunRecorder } from '../src/subagent-runs'
-import type { SessionIndexStore } from '../src'
+import type { MessageStore, SessionIndexStore } from '../src'
 
 const t = 1
 
@@ -683,6 +688,30 @@ describe('persisted subagent cards', () => {
       { id: 'u1', parts: ['text'] },
       { id: 'm1', parts: ['subagent', 'text'] },
     ])
+
+    // A paging store returns the host row and main's answer, with older rows
+    // left: the page keeps the store's cursor, also though the window takes
+    // the host row with the answer.
+    const store = persistence.stores.messages
+    const rows = await store.loadThread('desk')
+    persistence.stores.messages = defineMessageStore({
+      loadThread(threadId, options) {
+        if (options?.limit === undefined) return store.loadThread(threadId)
+        return Promise.resolve({
+          messages: rows.slice(-2),
+          truncated: true as const,
+          cursor: 'store-cursor',
+        })
+      },
+      saveThread(threadId, messages) {
+        return store.saveThread(threadId, messages)
+      },
+    } as MessageStore)
+    const paged = await load('&limit=1')
+    expect(shape(paged.messages)).toEqual([
+      { id: 'm1', parts: ['subagent', 'text'] },
+    ])
+    expect(paged.page).toEqual({ truncated: true, cursor: 'store-cursor' })
   })
 
   it("shows a routed run's host message as live: the cards, without the folded text or its mark", async () => {

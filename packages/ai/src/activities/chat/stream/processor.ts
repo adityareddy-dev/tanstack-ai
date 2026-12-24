@@ -670,7 +670,8 @@ export class StreamProcessor {
     // Step 2: Create a tool-result part (for LLM conversation history). A
     // failed call keeps its error object, as the row of a server tool that
     // throws does, so a reload shows the same result.
-    const content = normalizeToolResult(error ? { error } : output)
+    const result = error ? { error } : output
+    const content = normalizeToolResult(result)
     const toolResultState: ToolResultState = error ? 'error' : 'complete'
 
     // A client tool that the user approved keeps the answer on its result,
@@ -687,7 +688,7 @@ export class StreamProcessor {
       undefined,
       {
         tanstack: {
-          ...textToolResultMark(output),
+          ...textToolResultMark(result),
           ...(answered?.approved !== undefined && {
             approval: { id: answered.id, approved: answered.approved },
           }),

@@ -272,12 +272,13 @@ The rules for the start of a run:
 The rules for steps:
 
 - `STEP_STARTED` comes before the first output event of a model call. A model call that fails before any output has no step.
+- A model call that fails after it sends output ends with `RUN_ERROR`. It has no `STEP_FINISHED`, so do not wait for one after an error.
 - `STEP_FINISHED` comes when the model call ends. Its `metadata.tanstack` has the `finishReason`, `model`, and `responseId` of that call.
 - The `RUN_FINISHED` of a subagent run does not end the step of the parent.
 - `chat()` owns the step boundaries. It drops `STEP_STARTED` and `STEP_FINISHED` events that an adapter sends.
 - Middleware sees the step events in `onChunk`. Each model call adds two chunks, so `chunkIndex` counts them too.
 
-`StreamProcessor` and `useChat` end the assistant message on the `STEP_FINISHED` of a model call. The text or thinking of the next model call goes into a new message. A step with another name, for example one step for each node of an AG-UI graph server, does not end the message.
+`StreamProcessor` and `useChat` end the assistant message on the `STEP_FINISHED` of a model call. The text or thinking of the next model call goes into a new message. One exception: a message that holds only thinking stays open, so the thinking and text of the next call join it. A step with another name, for example one step for each node of an AG-UI graph server, does not end the message.
 
 On the server, read the result of each model call:
 

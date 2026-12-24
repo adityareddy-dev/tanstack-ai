@@ -385,18 +385,15 @@ function uiBeforeCursor(messages: Array<UIMessage>, cursor: string) {
 
 function windowFromMessagePage(page: MessagePage, pageSize: number) {
   const ui = modelMessagesToUIMessages(page.messages)
-  if (ui.length > pageSize) {
-    // Extra slice uses a library-minted cursor. Keeping the adapter cursor
-    // after dropping the oldest row would skip that row on the next GET.
-    return newestUiWindow(ui, pageSize)
+  // A window that drops rows mints a library cursor: the adapter cursor
+  // would skip the dropped rows on the next GET. A window that keeps every
+  // row (a handoff's host row joins the answer) keeps the adapter's page.
+  const window = ui.length > pageSize ? newestUiWindow(ui, pageSize) : null
+  if (window && window.messages.length < ui.length) return window
+  return {
+    messages: ui,
+    page: page.truncated ? pageFromCursor(page.cursor) : completePage(),
   }
-  if (page.truncated) {
-    return {
-      messages: ui,
-      page: pageFromCursor(page.cursor),
-    }
-  }
-  return { messages: ui, page: completePage() }
 }
 
 async function windowFromArray(input: {

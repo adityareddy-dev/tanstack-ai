@@ -171,8 +171,8 @@ A snapshot row keeps the call metadata of a finished message, such as `source` a
 
 ### Times and ids in the saved transcript
 
-- Each assistant row has the time its model call started as `createdAt`. `chat()` reads the server clock. `useChat` stamps a live message with the browser clock, so the two times can differ a little.
-- A reload keeps the stored ids. Assistant rows with the same id, and no user or system message between them, load as one message.
+- Each assistant row has a `createdAt`: the time `chat()` gets the first output of the model call. This is a little after the call starts. `chat()` reads the server clock. `useChat` stamps a live message with the browser clock, so the two times can differ a little.
+- A reload keeps the stored ids. Assistant rows with the same id that come one after the other load as one message. If a row with another id comes between them, the later row loads as a message of its own.
 - A store that `chat()` did not write can repeat an id. The reload gives the later message the first free id after it: `<id>-2`, `<id>-3`, and so on.
 
 ### Structured output in the saved transcript

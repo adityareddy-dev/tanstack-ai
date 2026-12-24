@@ -1236,9 +1236,9 @@ class TextEngine<
   private readonly lazyToolManager: LazyToolManager
   /** A public interruption terminal must always have this run's start event. */
   private hasPublicRunStarted = false
-  /** The run of the RUN_STARTED that chat() made, when the adapter sent none
-   * first. */
-  private syntheticRunId: string | undefined
+  /** The run of the stream's one RUN_STARTED, whoever sent it: chat(), or
+   * the adapter at the start of its first call. */
+  private publicRunId: string | undefined
   /** Model calls so far, for the AG-UI step names. */
   private modelCallCount = 0
   private readonly initialMessageCount: number
@@ -2583,12 +2583,9 @@ class TextEngine<
             this.deferredToolCallRunFinishedChunks.push(spec)
             continue
           }
-          if (spec.type === EventType.RUN_STARTED) {
-            if (this.hasPublicRunStarted) continue
-            this.hasPublicRunStarted = true
-          }
+          if (!this.startsPublicRun(spec)) continue
           this.logger.output(`type=${spec.type}`, { chunk: spec })
-          yield spec
+          yield this.ofPublicRun(spec)
           this.middlewareCtx.chunkIndex++
         }
       }
@@ -2620,6 +2617,7 @@ class TextEngine<
   private async *startRun(raw: AdapterYieldChunk) {
     if (isStoredReplayChunk(raw)) {
       this.hasPublicRunStarted = true
+      if (raw.type === EventType.RUN_STARTED) this.publicRunId = raw.runId
       return
     }
     if (raw.type === EventType.RUN_STARTED) return
@@ -3758,21 +3756,39 @@ class TextEngine<
   }
 
   /**
-   * A model call's RUN_FINISHED names the run of the public RUN_STARTED. When
-   * chat() made that RUN_STARTED, an adapter can name another run.
+   * Each RUN_FINISHED and RUN_ERROR of the stream names the run of its one
+   * RUN_STARTED. An adapter can name each call's run, and the structured
+   * finalization its own: the stream still has one run. A child's events
+   * keep their own run.
    */
-  private ofPublicRun(chunk: RunFinishedEvent) {
-    const runId = this.syntheticRunId
-    return runId === undefined || chunk.runId === runId
+  private ofPublicRun<T extends StreamChunk>(chunk: T): T {
+    const runId = this.publicRunId
+    if (runId === undefined || isSubagentChunk(chunk)) return chunk
+    if (chunk.type === EventType.RUN_FINISHED)
+      return chunk.runId === runId ? chunk : { ...chunk, runId }
+    if (chunk.type !== EventType.RUN_ERROR) return chunk
+    const tanstack = chunk.metadata?.tanstack
+    return tanstack?.runId === undefined || tanstack.runId === runId
       ? chunk
-      : { ...chunk, runId }
+      : {
+          ...chunk,
+          metadata: { ...chunk.metadata, tanstack: { ...tanstack, runId } },
+        }
+  }
+
+  /** Keep the run of the stream's first RUN_STARTED. */
+  private startsPublicRun(spec: StreamChunk): boolean {
+    if (spec.type !== EventType.RUN_STARTED) return true
+    if (this.hasPublicRunStarted) return false
+    this.hasPublicRunStarted = true
+    this.publicRunId = spec.runId
+    return true
   }
 
   private async *emitSyntheticRunStarted(
     finishEvent: RunFinishedEvent,
   ): AsyncGenerator<StreamChunk, void, void> {
     if (this.hasPublicRunStarted) return
-    this.syntheticRunId = finishEvent.runId
     yield* this.pipeThroughMiddleware({
       type: EventType.RUN_STARTED,
       runId: finishEvent.runId,
@@ -6783,16 +6799,13 @@ class TextEngine<
       this.recordPublicActivity(output, applied)
       for (const spec of normalizeStreamChunk(output as AdapterYieldChunk)) {
         restorePublicUsage(spec)
-        if (spec.type === EventType.RUN_STARTED) {
-          if (this.hasPublicRunStarted) continue
-          this.hasPublicRunStarted = true
-        }
+        if (!this.startsPublicRun(spec)) continue
         // Persist MCP Apps ui-resource emissions onto the tool-call anchor
         // message so interrupt MESSAGES_SNAPSHOT chunks keep them (#1397).
         if (spec.type === EventType.CUSTOM && spec.name === 'ui-resource') {
           this.recordEmittedUiResource((spec as CustomEvent).value)
         }
-        yield spec
+        yield this.ofPublicRun(spec)
         this.middlewareCtx.chunkIndex++
       }
     }

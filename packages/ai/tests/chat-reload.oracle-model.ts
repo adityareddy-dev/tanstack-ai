@@ -354,6 +354,8 @@ type Aside =
   | 'client before'
   | 'client after'
   | 'client fails after'
+  /** The client fails the call and still passes an output. */
+  | 'client fails with output'
   | 'server before'
   | 'server after'
   /** A client call that the client answers in a later request, not with
@@ -364,6 +366,7 @@ const ASIDES = [
   'client before',
   'client after',
   'client fails after',
+  'client fails with output',
   'server before',
   'server after',
 ] as const satisfies ReadonlyArray<Aside>
@@ -1231,7 +1234,12 @@ const STATES = [
   'a late snapshot after the run, then the stream ends',
   'the stream end of a request that middleware ends comes twice',
   'the user sends another message and the model answers blank',
+  'the client fails a call beside the gate with an output',
 ] as const
+
+/** The client fails its call beside the gate, with or without an output. */
+const asideFails = (aside: Aside | undefined) =>
+  aside?.startsWith('client fails') === true
 
 const isObject = (value: Json): value is { [k: string]: Json } =>
   value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -1375,8 +1383,13 @@ function reachedStates(planned: History): Array<string> {
   if (planned.approval?.afterRound) states.push(STATES[54])
   if (planned.approval?.tool === 'client') states.push(STATES[55])
   if (planned.approval?.aside.startsWith('client')) states.push(STATES[56])
-  if (planned.approval?.aside === 'client fails after' && !isUnsent(planned))
+  if (asideFails(planned.approval?.aside) && !isUnsent(planned))
     states.push(STATES[69])
+  if (
+    planned.approval?.aside === 'client fails with output' &&
+    !isUnsent(planned)
+  )
+    states.push(STATES[80])
   if (storesChat(planned)) states.push(STATES[70])
   if (planned.approval?.aside.startsWith('server')) states.push(STATES[60])
   if (waitsOnClientGate(planned)) states.push(STATES[61])
@@ -2343,6 +2356,20 @@ const constructedHistories = [
           afterRound: false,
           tool: 'server',
           aside: 'client fails after',
+          clientRuns: true,
+        },
+      ],
+      [
+        // The client fails its call and passes an output too: the row keeps
+        // the error object, not the output string.
+        STATES[80],
+        {
+          decision: 'approved',
+          value: 'ran',
+          via: 'resume',
+          afterRound: false,
+          tool: 'server',
+          aside: 'client fails with output',
           clientRuns: true,
         },
       ],
@@ -4112,10 +4139,14 @@ async function runAndReload(
         gate?.type === 'tool-call' ? (gate.approval?.id ?? '') : ''
       if (decision !== 'cancelled')
         processor.addToolApprovalResponse(interruptId, decision === 'approved')
-      const asideFails = aside === 'client fails after'
-      if (answersAside && asideFails)
-        processor.addToolResult(ASIDE_CALL, undefined, ASIDE_ERROR)
-      if (answersAside && !asideFails) {
+      const fails = asideFails(aside)
+      if (answersAside && fails)
+        processor.addToolResult(
+          ASIDE_CALL,
+          aside === 'client fails with output' ? ASIDE_VALUE : undefined,
+          ASIDE_ERROR,
+        )
+      if (answersAside && !fails) {
         processor.addToolResult(ASIDE_CALL, ASIDE_VALUE)
         showOutput(ASIDE_CALL)
       }
@@ -4135,7 +4166,7 @@ async function runAndReload(
             },
         ...(answersAside
           ? [
-              asideFails
+              fails
                 ? {
                     interruptId: clientInterrupt(ASIDE_CALL),
                     status: 'resolved' as const,

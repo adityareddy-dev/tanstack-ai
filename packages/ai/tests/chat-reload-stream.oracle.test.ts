@@ -12,7 +12,7 @@
  * processor.processChunk(foreignUiResource)     // → on the owner, else the active message, once per key
  * adapter chunk { subagentRunId }               // → never in the parent's own message
  * await chat({ outputSchema })                  // → ctx.chunkIndex counts every chunk; a harness child's activity is recorded
- * adapter RUN_FINISHED { runId: own }           // → names the run of the stream's RUN_STARTED
+ * adapter RUN_FINISHED / RUN_ERROR { runId: own } // → names the run of the stream's one RUN_STARTED, whoever started it
  * ```
  *
  * Why does a later model call's thinking open a message of its own? The
@@ -64,7 +64,7 @@
  * counted, not read. One child run, in the first model call; its call of a
  * client tool is answered after the run. A takeover log never ends with a
  * step event the first host saved before the next chunk: the second host
- * sends that step event again (waiting for the maintainer).
+ * sends that step event again (a known bug, #2599).
  */
 import fc from 'fast-check'
 import { z } from 'zod'
@@ -343,7 +343,7 @@ oracleProperty<History, Expected>({
     authority:
       'Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-17 (seventeenth round): in a resumed request RUN_STARTED comes first; every event of a run comes after its RUN_STARTED; the histories include a takeover of an adapter that sends no RUN_STARTED. 2026-12-16: this law is adopted; chat() emits STEP_STARTED / STEP_FINISHED around each model call, with that call finishReason, model and responseId on STEP_FINISHED, drops the step events an adapter sends itself, and StreamProcessor seals an assistant message on STEP_FINISHED. Decision by Tom Beckenham (GitHub tombeckenham), 2026-12-25: only the STEP_FINISHED of a chat() model call (its stepName from modelCallStepName) seals a message. 2026-12-15: RUN_STARTED comes first, also in outputSchema runs. TextEngine.modelStep: on a takeover, a step event that a stored chunk opens or closes is in the event log too, so the log does not get it a second time (test "marks the step events of a replayed stored prefix as stored too" in chat.test.ts). 2026-12-21 (eighteenth round, D17): the public RUN_STARTED keeps the own fields of the adapter, such as the model name; docs/adapters/anthropic.md: RUN_STARTED names the model of the call; docs/chat/stream-events.md: if the adapter does not send RUN_STARTED first, chat() sends its own, and TanStack extras live under metadata.tanstack.',
     limits: [
-      'A failed model call ends the run with RUN_ERROR and no STEP_FINISHED; only the last model call of a run fails in these histories. A takeover replays the first model call of the first request, and the log ends right after one of its chunks. A log that ends with a step event the first host saved before the next chunk is not generated: the second host sends that step event again, so the log has it twice (waiting for the maintainer).',
+      'A failed model call ends the run with RUN_ERROR and no STEP_FINISHED; only the last model call of a run fails in these histories. A takeover replays the first model call of the first request, and the log ends right after one of its chunks. A log that ends with a step event the first host saved before the next chunk is not generated: the second host sends that step event again, so the log has it twice (a known bug, #2599).',
       CROWDED_CHAT_LIMIT,
     ].join(' '),
   },
@@ -1138,33 +1138,66 @@ oracleProperty<PromisedRun, PromisedExpected>({
 })
 
 const ONE_RUN_ID =
-  "every RUN_FINISHED names the run of the stream's RUN_STARTED"
+  "every RUN_FINISHED and RUN_ERROR names the run of the stream's RUN_STARTED"
 
-/** A run whose adapter sends no RUN_STARTED, so chat() sends the run's own. */
+/**
+ * One chat() request. The adapter can start each call's run itself, as Chat
+ * Completions and Groq do, or send no RUN_STARTED; it names each run the
+ * request's, or one of its own, as Chat Completions does when the caller
+ * sends no runId. The run ends with an answer, a structured-output
+ * finalization (tools configured, none called in the last call), an approval
+ * the run waits on, or a failed last call.
+ */
 interface NamedRun {
-  /** The model calls: a server tool call before the answer, or the answer alone. */
+  /** The model calls: a server tool call before the last call, or the last call alone. */
   calls: 1 | 2
-  /** The run id that the adapter puts on each RUN_FINISHED: the request's, or one of its own for each call. */
+  /** Who sends the run's RUN_STARTED: chat(), or the adapter at the start of each call. */
+  starts: 'chat' | 'adapter'
+  /** The run id that the adapter puts on its run events: the request's, or one of its own for each call. */
   names: 'request' | 'own'
+  /** Whether the caller passes a runId. Without one, the adapter and the structured fallback name a run of their own. */
+  caller: 'runId' | 'none'
+  /** How the last call ends the run. */
+  ending: 'answer' | 'structured' | 'approval' | 'error'
 }
 
 const namedRun: fc.Arbitrary<NamedRun> = fc.record({
   calls: fc.constantFrom(1 as const, 2 as const),
+  starts: fc.constantFrom('chat' as const, 'adapter' as const),
   names: fc.constantFrom('request' as const, 'own' as const),
+  caller: fc.constantFrom('runId' as const, 'none' as const),
+  ending: fc.constantFrom(
+    'answer' as const,
+    'structured' as const,
+    'approval' as const,
+    'error' as const,
+  ),
 })
 
 const NAMED_STATES = [
   'the adapter names the request run',
   'the adapter names a run of its own',
-  'a tool call before the answer',
+  'a tool call before the last call',
+  'the adapter starts each run',
+  'a structured-output finalization ends the run',
+  'an approval ends the run',
+  'the last call fails',
 ] as const
 
+/** Whether the adapter names a run of its own: it does, or the caller gave no run id for it to name. */
+const ownNames = (plan: NamedRun) =>
+  plan.names === 'own' || plan.caller === 'none'
+
 const namedStates = (plan: NamedRun) => [
-  plan.names === 'own' ? NAMED_STATES[1] : NAMED_STATES[0],
+  ownNames(plan) ? NAMED_STATES[1] : NAMED_STATES[0],
   ...(plan.calls === 2 ? [NAMED_STATES[2]] : []),
+  ...(plan.starts === 'adapter' ? [NAMED_STATES[3]] : []),
+  ...(plan.ending === 'structured' ? [NAMED_STATES[4]] : []),
+  ...(plan.ending === 'approval' ? [NAMED_STATES[5]] : []),
+  ...(plan.ending === 'error' ? [NAMED_STATES[6]] : []),
 ]
 
-/** A model that sends no RUN_STARTED and names the run of each call's RUN_FINISHED as the plan says. */
+/** A model whose run events start and name each call's run as the plan says. */
 function namedAdapter(plan: NamedRun): AnyTextAdapter {
   let call = 0
   return {
@@ -1182,53 +1215,66 @@ function namedAdapter(plan: NamedRun): AnyTextAdapter {
     chatStream: (options) => {
       const n = ++call
       const at = { timestamp: 0 }
-      const runId = plan.names === 'own' ? `adapter-run-${n}` : options.runId
-      const asks = plan.calls === 2 && n === 1
-      const body: Array<StreamChunk> = asks
-        ? [
-            {
-              ...at,
-              type: EventType.TOOL_CALL_START,
-              toolCallId: 'call-1',
-              toolCallName: 'lookup',
-            },
-            {
-              ...at,
-              type: EventType.TOOL_CALL_ARGS,
-              toolCallId: 'call-1',
-              delta: '{}',
-            },
-            { ...at, type: EventType.TOOL_CALL_END, toolCallId: 'call-1' },
-          ]
-        : [
-            {
-              ...at,
-              type: EventType.TEXT_MESSAGE_START,
-              messageId: `answer-${n}`,
-              role: 'assistant',
-            },
-            {
-              ...at,
-              type: EventType.TEXT_MESSAGE_CONTENT,
-              messageId: `answer-${n}`,
-              delta: 'Done',
-            },
-            {
-              ...at,
-              type: EventType.TEXT_MESSAGE_END,
-              messageId: `answer-${n}`,
-            },
-          ]
+      const runId =
+        plan.names === 'own' || options.runId === undefined
+          ? `adapter-run-${n}`
+          : options.runId
+      const threadId = options.threadId ?? 'desk'
+      const last = n === plan.calls
+      const toolCall = (toolCallId: string, toolCallName: string) =>
+        [
+          { ...at, type: EventType.TOOL_CALL_START, toolCallId, toolCallName },
+          { ...at, type: EventType.TOOL_CALL_ARGS, toolCallId, delta: '{}' },
+          { ...at, type: EventType.TOOL_CALL_END, toolCallId },
+        ] satisfies Array<StreamChunk>
+      const start: Array<StreamChunk> =
+        plan.starts === 'adapter'
+          ? [{ ...at, type: EventType.RUN_STARTED, runId, threadId }]
+          : []
+      const finish = (finishReason: 'tool_calls' | 'stop'): StreamChunk => ({
+        ...at,
+        type: EventType.RUN_FINISHED,
+        runId,
+        threadId,
+        finishReason,
+      })
+      const body: Array<StreamChunk> = !last
+        ? [...toolCall('call-1', 'lookup'), finish('tool_calls')]
+        : plan.ending === 'approval'
+          ? [...toolCall('call-2', 'confirm'), finish('tool_calls')]
+          : plan.ending === 'error'
+            ? [
+                {
+                  ...at,
+                  type: EventType.RUN_ERROR,
+                  runId,
+                  message: 'model failed',
+                },
+              ]
+            : [
+                {
+                  ...at,
+                  type: EventType.TEXT_MESSAGE_START,
+                  messageId: `answer-${n}`,
+                  role: 'assistant',
+                },
+                {
+                  ...at,
+                  type: EventType.TEXT_MESSAGE_CONTENT,
+                  messageId: `answer-${n}`,
+                  delta: 'Done',
+                },
+                {
+                  ...at,
+                  type: EventType.TEXT_MESSAGE_END,
+                  messageId: `answer-${n}`,
+                },
+                finish('stop'),
+              ]
       return (async function* () {
         await Promise.resolve()
+        yield* start
         yield* body
-        yield {
-          ...at,
-          type: EventType.RUN_FINISHED,
-          runId: runId ?? 'none',
-          threadId: options.threadId ?? 'desk',
-          finishReason: asks ? 'tool_calls' : 'stop',
-        }
       })()
     },
     structuredOutput: async () => ({ data: {}, rawText: '{}' }),
@@ -1239,68 +1285,187 @@ async function namedDriver(
   plan: NamedRun,
   observe: (checkpoint: string, value: unknown) => void,
 ) {
-  const runs: Array<{ type: string; runId: string }> = []
+  const runs: Array<{ type: string; runId: string | undefined }> = []
+  const tools = [
+    {
+      name: 'lookup',
+      description: 'Looks up',
+      execute: async () => 'found',
+    },
+    {
+      name: 'confirm',
+      description: 'Runs once the user approves it',
+      needsApproval: true,
+      execute: async () => 'confirmed',
+    },
+  ]
   try {
-    for await (const chunk of chat({
+    const stream = chat({
       adapter: namedAdapter(plan),
       threadId: 'desk',
-      runId: 'run-1',
+      ...(plan.caller === 'runId' ? { runId: 'run-1' } : {}),
       messages: [{ role: 'user', content: 'Go' }],
-      tools: [
-        {
-          name: 'lookup',
-          description: 'Looks up',
-          execute: async () => 'found',
-        },
-      ],
-    })) {
+      tools,
+      ...(plan.ending === 'structured'
+        ? { outputSchema: z.object({}), stream: true as const }
+        : {}),
+    })
+    for await (const chunk of stream) {
       if (
         chunk.type === EventType.RUN_STARTED ||
         chunk.type === EventType.RUN_FINISHED
       )
         runs.push({ type: chunk.type, runId: chunk.runId })
+      else if (chunk.type === EventType.RUN_ERROR)
+        runs.push({
+          type: chunk.type,
+          runId: chunk.runId ?? chunk.metadata?.tanstack?.runId,
+        })
     }
   } catch (error) {
     observe('run error', error instanceof Error ? error.message : String(error))
   }
-  observe('run events', runs)
+  // chat() and the structured fallback make a random run id when the caller
+  // sends none. Each such id gets a label by first appearance, so a replay
+  // records the same trace and two different minted runs still differ.
+  const minted = new Map<string, string>()
+  const label = (runId: string | undefined) =>
+    runId === undefined || runId === 'run-1' || runId.startsWith('adapter-run-')
+      ? runId
+      : (minted.get(runId) ??
+        minted.set(runId, `minted-${minted.size + 1}`).get(runId))
+  observe(
+    'run events',
+    runs.map((event) => ({ ...event, runId: label(event.runId) })),
+  )
 }
 
-oracleProperty<NamedRun, { finishes: number }>({
+/**
+ * The model: the terminal events of the stream, in order. Each call but the
+ * last ends a tool turn with RUN_FINISHED; the last call ends the run with
+ * RUN_FINISHED (an answer, the finalization's, or the approval's interrupt)
+ * or with RUN_ERROR. The stream's run is the adapter's first run when it
+ * starts runs itself (its RUN_STARTED is the stream's), and the request's
+ * when chat() starts it; a request with no caller runId has a run id that
+ * chat() makes, so the model names no literal id for it.
+ */
+interface NamedExpected {
+  terminals: Array<string>
+  runId: string | null
+}
+
+const namedModel = (plan: NamedRun): NamedExpected => ({
+  terminals: [
+    ...Array.from(
+      { length: plan.calls - 1 },
+      (): string => EventType.RUN_FINISHED,
+    ),
+    plan.ending === 'error' ? EventType.RUN_ERROR : EventType.RUN_FINISHED,
+  ],
+  runId:
+    plan.starts === 'adapter'
+      ? ownNames(plan)
+        ? 'adapter-run-1'
+        : 'run-1'
+      : plan.caller === 'runId'
+        ? 'run-1'
+        : null,
+})
+
+oracleProperty<NamedRun, NamedExpected>({
   id: 'chat-reload/run-finished-names-the-run',
   law: {
     statement:
-      "For every chat() run whose adapter sends no RUN_STARTED, the stream starts with the RUN_STARTED that chat() makes for the request's run, and each RUN_FINISHED of the stream names that run, also when the adapter names a run of its own.",
+      'For every chat() run, the stream has one RUN_STARTED, and each RUN_FINISHED and RUN_ERROR of the stream names that run, whoever started it: chat(), or the adapter at the start of its first call. This holds also when the adapter names a run of its own on each call, when a structured-output finalization ends the run, when the run waits on an approval, and when the last call fails.',
     authority:
-      'docs/chat/stream-events.md: a run (runId) spans RUN_STARTED to RUN_FINISHED (or RUN_ERROR), and if the adapter does not send RUN_STARTED first, chat() sends its own.',
+      'docs/chat/stream-events.md: a run (runId) spans RUN_STARTED to RUN_FINISHED (or RUN_ERROR), and if the adapter does not send RUN_STARTED first, chat() sends its own. Decision by Tom Beckenham (GitHub tombeckenham), 2026-12-25: every RUN_FINISHED and RUN_ERROR of the stream names the run of its one RUN_STARTED, also when the adapter started that run and names each later call, or the structured finalization, with a run of its own.',
     limits:
-      'One or two model calls; the first of two calls a server tool. An adapter that sends its own RUN_STARTED is not run: the stream then names the run that adapter starts.',
+      'One or two model calls; the first of two calls a server tool. The last call fails before any output. The structured finalization uses the fallback stream (an adapter with no structuredOutputStream).',
   },
-  owns: ['src/activities/chat/index.ts#TextEngine.ofPublicRun'],
+  owns: [
+    'src/activities/chat/index.ts#TextEngine.ofPublicRun',
+    'src/activities/chat/index.ts#TextEngine.startRun',
+  ],
   histories: {
     arbitrary: namedRun,
     states: [...NAMED_STATES],
-    runs: 10,
+    runs: 20,
     fixedSeeds: [20261221],
     constructed: [
       {
         name: 'the adapter names its own run on each call',
         enters: [NAMED_STATES[1], NAMED_STATES[2]],
-        build: (): NamedRun => ({ calls: 2, names: 'own' }),
+        build: (): NamedRun => ({
+          calls: 2,
+          starts: 'chat',
+          names: 'own',
+          caller: 'runId',
+          ending: 'answer',
+        }),
       },
       {
         name: 'the adapter names the request run',
         enters: [NAMED_STATES[0]],
-        build: (): NamedRun => ({ calls: 1, names: 'request' }),
+        build: (): NamedRun => ({
+          calls: 1,
+          starts: 'chat',
+          names: 'request',
+          caller: 'runId',
+          ending: 'answer',
+        }),
+      },
+      {
+        name: 'an adapter that starts its runs ends with a structured finalization',
+        enters: [NAMED_STATES[1], NAMED_STATES[3], NAMED_STATES[4]],
+        build: (): NamedRun => ({
+          calls: 1,
+          starts: 'adapter',
+          names: 'request',
+          caller: 'none',
+          ending: 'structured',
+        }),
+      },
+      {
+        name: 'an adapter that starts its runs names a run of its own after a tool call',
+        enters: [NAMED_STATES[1], NAMED_STATES[2], NAMED_STATES[3]],
+        build: (): NamedRun => ({
+          calls: 2,
+          starts: 'adapter',
+          names: 'own',
+          caller: 'runId',
+          ending: 'answer',
+        }),
+      },
+      {
+        name: 'an approval ends a run that the adapter names',
+        enters: [NAMED_STATES[1], NAMED_STATES[5]],
+        build: (): NamedRun => ({
+          calls: 1,
+          starts: 'chat',
+          names: 'own',
+          caller: 'runId',
+          ending: 'approval',
+        }),
+      },
+      {
+        name: 'the first call fails with a run of its own',
+        enters: [NAMED_STATES[1], NAMED_STATES[6]],
+        build: (): NamedRun => ({
+          calls: 1,
+          starts: 'chat',
+          names: 'own',
+          caller: 'runId',
+          ending: 'error',
+        }),
       },
     ],
   },
-  model: (plan: NamedRun) => ({ finishes: plan.calls }),
+  model: namedModel,
   driver: namedDriver,
   reached: (plan: NamedRun) => namedStates(plan),
-  check: (_plan, observations, expected) => {
+  check: (plan, observations, expected) => {
     const error = seen(observations, 'run error')
-    if (error)
+    if (error && plan.ending !== 'error')
       return violation(
         'run error',
         `the run failed: ${String(error.value)}`,
@@ -1308,21 +1473,26 @@ oracleProperty<NamedRun, { finishes: number }>({
       )
     const runs = (seen(observations, 'run events')?.value ?? []) as Array<{
       type: string
-      runId: string
+      runId: string | undefined
     }>
+    const start = runs[0]
+    if (start?.type !== EventType.RUN_STARTED)
+      return violation(
+        'run events',
+        `the stream does not start with RUN_STARTED: ${JSON.stringify(runs)}`,
+        ONE_RUN_ID,
+      )
+    const runId = expected.runId ?? start.runId
     return (
       differs(
         'run events',
         ONE_RUN_ID,
         runs,
         [
-          { type: EventType.RUN_STARTED, runId: 'run-1' },
-          ...Array.from({ length: expected.finishes }, () => ({
-            type: EventType.RUN_FINISHED,
-            runId: 'run-1',
-          })),
+          { type: EventType.RUN_STARTED, runId },
+          ...expected.terminals.map((type) => ({ type, runId })),
         ],
-        "a RUN_FINISHED does not name the run of the stream's RUN_STARTED",
+        "a run event does not name the run of the stream's RUN_STARTED",
       ) ?? pass
     )
   },
@@ -1339,6 +1509,47 @@ oracleProperty<NamedRun, { finishes: number }>({
                 value: (o.value as Array<{ type: string; runId: string }>).map(
                   (event) =>
                     event.type === EventType.RUN_FINISHED
+                      ? { ...event, runId: 'adapter-run-1' }
+                      : event,
+                ),
+              }
+            : o,
+        ),
+    },
+    {
+      name: "the finalization's RUN_FINISHED names the fallback's run",
+      law: ONE_RUN_ID,
+      history: {
+        constructed:
+          'an adapter that starts its runs ends with a structured finalization',
+      },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === 'run events'
+            ? {
+                ...o,
+                value: (o.value as Array<{ type: string; runId: string }>).map(
+                  (event) =>
+                    event.type === EventType.RUN_FINISHED
+                      ? { ...event, runId: 'fallback-run' }
+                      : event,
+                ),
+              }
+            : o,
+        ),
+    },
+    {
+      name: "the RUN_ERROR names the adapter's own run",
+      law: ONE_RUN_ID,
+      history: { constructed: 'the first call fails with a run of its own' },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === 'run events'
+            ? {
+                ...o,
+                value: (o.value as Array<{ type: string; runId: string }>).map(
+                  (event) =>
+                    event.type === EventType.RUN_ERROR
                       ? { ...event, runId: 'adapter-run-1' }
                       : event,
                 ),
