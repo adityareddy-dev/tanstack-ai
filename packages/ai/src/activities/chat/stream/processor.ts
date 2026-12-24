@@ -492,8 +492,9 @@ export class StreamProcessor {
    */
   private wroteThisTurn(message: UIMessage): boolean {
     const before = this.settledMessages.get(message.id)
-    if (before === message) return false
     // A new message has no settled form: undefined never equals its JSON.
+    // ponytail: one stringify per message at each stream end; add a
+    // reference check first if long chats make the stream end slow.
     return JSON.stringify(before) !== JSON.stringify(message)
   }
 
