@@ -620,6 +620,71 @@ describe('persisted subagent cards', () => {
     ).toEqual([{ id: 'm1', parts: ['subagent', 'text'] }])
   })
 
+  it("pages a handoff as the full load shows it: a page never splits the host row from main's answer", async () => {
+    const persistence = memoryPersistence()
+    const { agent } = noteTaker()
+    const main = scriptedAdapter([
+      [
+        {
+          type: EventType.RUN_STARTED,
+          runId: 'm',
+          threadId: 'desk',
+          timestamp: t,
+        },
+        ...textMessage('m1', 'All noted.'),
+        {
+          type: EventType.RUN_FINISHED,
+          runId: 'm',
+          threadId: 'desk',
+          finishReason: 'stop',
+          timestamp: t,
+        },
+      ],
+    ])
+    await collect(
+      chat({
+        adapter: main,
+        threadId: 'desk',
+        runId: 'run-1',
+        messages: [{ id: 'u1', role: 'user', content: 'Notes' }],
+        middleware: [withPersistence(persistence)],
+        subagents: {
+          agents: [agent],
+          router: () => 'writer',
+          strategy: 'handoff',
+        },
+      }),
+    )
+
+    const load = async (query: string) => {
+      const response = await reconstructChat(
+        persistence,
+        new Request(`http://local/api/chat?threadId=desk${query}`),
+      )
+      const body: Desk & { page?: { cursor?: string } } = await response.json()
+      return body
+    }
+    const shape = (messages: Array<UIMessage>) =>
+      messages.map((message) => ({
+        id: message.id,
+        parts: message.parts.map((part) => part.type),
+      }))
+    // The newest page holds one message: main's answer, whose host row is
+    // the stored row just before it.
+    const newest = await load('&limit=1')
+    const cursor = newest.page?.cursor ?? ''
+    const older = await load(`&limit=5&before=${encodeURIComponent(cursor)}`)
+    const full = await load('')
+
+    expect(shape([...older.messages, ...newest.messages])).toEqual(
+      shape(full.messages),
+    )
+    expect(shape(full.messages)).toEqual([
+      { id: 'u1', parts: ['text'] },
+      { id: 'm1', parts: ['subagent', 'text'] },
+    ])
+  })
+
   it("shows a routed run's host message as live: the cards, without the folded text or its mark", async () => {
     const persistence = memoryPersistence()
     const { agent } = noteTaker()

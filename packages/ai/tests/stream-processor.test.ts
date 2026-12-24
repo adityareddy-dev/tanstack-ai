@@ -28,6 +28,7 @@ import type { Message as AGUIMessage } from '@ag-ui/core'
 import { aguiSnapshotMessageToUIMessage } from '../src/activities/chat/messages'
 import { tanstackMetadata } from '../src/utilities/merge-metadata'
 import { uiMessagesToWire } from '../src/utilities/ag-ui-wire'
+import { modelCallStepName } from '../src/utilities/model-call-step'
 
 // ============================================================================
 // Helpers
@@ -3688,6 +3689,46 @@ describe('StreamProcessor', () => {
       expect(ends).toEqual(['msg-1'])
     })
 
+    it('does not report an earlier turn again when the next turn writes no answer', () => {
+      const ends: Array<string> = []
+      const processor = new StreamProcessor({
+        events: { onStreamEnd: (message) => ends.push(message.id) },
+      })
+      const turn = (runId: string, text: string) => {
+        processor.addUserMessage('again')
+        processor.prepareAssistantMessage()
+        for (const event of [
+          ev.runStarted(runId),
+          ev.textStart(`${runId}-msg`),
+          ev.textContent(text, `${runId}-msg`),
+          ev.textEnd(`${runId}-msg`),
+          ev.runFinished('stop', runId),
+        ])
+          processor.processChunk(event)
+        processor.finalizeStream()
+      }
+      turn('run-1', 'Hi')
+      turn('run-2', ' \n')
+
+      expect(ends).toEqual(['run-1-msg'])
+    })
+
+    it('does not report loaded history when a run writes no answer', () => {
+      const onStreamEnd = vi.fn()
+      const processor = new StreamProcessor({ events: { onStreamEnd } })
+      processor.setMessages([
+        {
+          id: 'old',
+          role: 'assistant',
+          parts: [{ type: 'text', content: 'Earlier' }],
+        },
+      ])
+      processor.processChunk(ev.runStarted())
+      processor.processChunk(ev.runFinished('stop'))
+
+      expect(onStreamEnd).not.toHaveBeenCalled()
+    })
+
     it('fires onMessagesChange only when the messages change', () => {
       const shown: Array<string> = []
       const processor = new StreamProcessor({
@@ -3759,7 +3800,7 @@ describe('StreamProcessor', () => {
       const processor = new StreamProcessor()
       const stepFinished = (finishReason: string) =>
         chunk(EventType.STEP_FINISHED, {
-          stepName: 'call',
+          stepName: modelCallStepName(1),
           metadata: { tanstack: { finishReason } },
         })
       for (const event of [
@@ -3784,6 +3825,32 @@ describe('StreamProcessor', () => {
         processor.processChunk(event)
       return processor.getMessages()
     }
+
+    it('ends no message at a step that chat() did not make', () => {
+      // An AG-UI server that sends a step per graph node, inside one answer.
+      const processor = new StreamProcessor()
+      for (const event of [
+        ev.runStarted(),
+        ev.textStart('msg-1'),
+        ev.textContent('Hel', 'msg-1'),
+        chunk(EventType.STEP_STARTED, { stepName: 'node' }),
+        chunk(EventType.STEP_FINISHED, { stepName: 'node' }),
+        ev.textContent('lo', 'msg-1'),
+        ev.textEnd('msg-1'),
+        ev.runFinished('stop'),
+      ])
+        processor.processChunk(event)
+
+      expect(
+        processor
+          .getMessages()
+          .map((m) => [
+            m.id,
+            m.parts.map((p) => (p.type === 'text' ? p.content : p.type)),
+            tanstackMetadata(m)?.finishReason,
+          ]),
+      ).toEqual([['msg-1', ['Hello'], 'stop']])
+    })
 
     it('gives the thinking of the next call its own message', () => {
       expect(twoCalls().map((m) => [m.id, m.parts.map((p) => p.type)])).toEqual(
@@ -3812,7 +3879,7 @@ describe('StreamProcessor', () => {
         }),
         ev.toolEnd('tc-1'),
         chunk(EventType.STEP_FINISHED, {
-          stepName: 'call',
+          stepName: modelCallStepName(1),
           metadata: { tanstack: step },
         }),
         ...finishes.map((tanstack) =>
@@ -3835,13 +3902,13 @@ describe('StreamProcessor', () => {
         ev.runStarted(),
         ev.reasoningStart('r-1'),
         ev.reasoningContent('Hmm.', 'r-1'),
-        chunk(EventType.STEP_FINISHED, { stepName: 'call-1' }),
+        chunk(EventType.STEP_FINISHED, { stepName: modelCallStepName(1) }),
         ev.reasoningStart('r-2'),
         ev.reasoningContent('Why.', 'r-2'),
         ev.textStart('msg-2'),
         ev.textContent('Done.', 'msg-2'),
         ev.textEnd('msg-2'),
-        chunk(EventType.STEP_FINISHED, { stepName: 'call-2' }),
+        chunk(EventType.STEP_FINISHED, { stepName: modelCallStepName(2) }),
         ev.runFinished('stop'),
       ])
         processor.processChunk(event)
@@ -3874,11 +3941,11 @@ describe('StreamProcessor', () => {
           toolCallName: 'lookup',
         }),
         ev.toolEnd('tc-1'),
-        chunk(EventType.STEP_FINISHED, { stepName: 'call-1' }),
+        chunk(EventType.STEP_FINISHED, { stepName: modelCallStepName(1) }),
         ev.runFinished('tool_calls'),
         ev.reasoningStart('r'),
         ev.reasoningContent('B.', 'r'),
-        chunk(EventType.STEP_FINISHED, { stepName: 'call-2' }),
+        chunk(EventType.STEP_FINISHED, { stepName: modelCallStepName(2) }),
         ev.runFinished('stop'),
       ])
         processor.processChunk(event)

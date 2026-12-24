@@ -39,6 +39,7 @@ import {
   withTanstackMetadata,
 } from '../../../utilities/merge-metadata'
 import { getChunkRunId } from '../../../utilities/chunk-ids'
+import { isModelCallStep } from '../../../utilities/model-call-step'
 import {
   finishToolCallArguments,
   parseToolArguments,
@@ -451,10 +452,11 @@ export class StreamProcessor {
   private hasError = false
   private isDone = false
   private streamEndEmitted = false
-  // The messages as they were when the current run started. The blank sweep
-  // and the stream end act only on messages the run wrote: new ones, or ones
-  // it changed. See wroteThisRun().
-  private runStartMessages = new Map<string, UIMessage>()
+  // The messages as the last stream end (or a load) left them. The blank
+  // sweep and the stream end act only on messages written since: by the run,
+  // or by the client between runs (an approval, a tool result). See
+  // wroteThisTurn().
+  private settledMessages = new Map<string, UIMessage>()
 
   // Recording
   private recording: ChunkRecording | null = null
@@ -474,21 +476,22 @@ export class StreamProcessor {
     if (options.initialMessages) {
       this.messages = [...options.initialMessages]
     }
-    this.markRunStart()
+    this.settle()
   }
 
-  private markRunStart(): void {
-    this.runStartMessages = new Map(this.messages.map((m) => [m.id, m]))
+  private settle(): void {
+    this.settledMessages = new Map(this.messages.map((m) => [m.id, m]))
   }
 
   /**
-   * Whether the current run created or changed this message. Updates replace
-   * a changed message object and keep the others, so an unchanged reference
-   * is a message from before the run. A snapshot sends new objects, so one
-   * that equals the message from before the run is not a write either.
+   * Whether this turn created or changed the message since the last stream
+   * end or load. Updates replace a changed message object and keep the
+   * others, so an unchanged reference is a settled message. A snapshot sends
+   * new objects, so one that equals the settled message is not a write
+   * either.
    */
-  private wroteThisRun(message: UIMessage): boolean {
-    const before = this.runStartMessages.get(message.id)
+  private wroteThisTurn(message: UIMessage): boolean {
+    const before = this.settledMessages.get(message.id)
     if (before === undefined) return true
     if (before === message) return false
     return JSON.stringify(before) !== JSON.stringify(message)
@@ -503,6 +506,7 @@ export class StreamProcessor {
    */
   setMessages(messages: Array<UIMessage>): void {
     this.messages = [...messages]
+    this.settle()
     this.emitMessagesChange()
   }
 
@@ -532,6 +536,8 @@ export class StreamProcessor {
       }
       existingIds.add(message.id)
       olderMessages.push(message)
+      // Loaded history: no turn wrote it.
+      this.settledMessages.set(message.id, message)
     }
     this.messages = [...olderMessages, ...this.messages]
     this.emitMessagesChange()
@@ -987,11 +993,13 @@ export class StreamProcessor {
         )
         break
 
-      case 'STEP_FINISHED':
-        this.handleStepFinishedEvent(
-          chunk as Extract<StreamChunk, { type: 'STEP_FINISHED' }>,
-        )
+      case 'STEP_FINISHED': {
+        // Only a model call of chat() ends a message. Another step (a graph
+        // node of another AG-UI server) changes no message.
+        const step = chunk as Extract<StreamChunk, { type: 'STEP_FINISHED' }>
+        if (isModelCallStep(step.stepName)) this.handleStepFinishedEvent(step)
         break
+      }
 
       case 'REASONING_START':
       case 'REASONING_MESSAGE_END':
@@ -2178,6 +2186,9 @@ export class StreamProcessor {
         ? prevMessages
         : next
     if (duringRun) this.retainRunStateForSnapshot(this.messages)
+    // With no run open the snapshot is a load, as setMessages: no turn wrote
+    // it, so its stream end reports nothing.
+    else this.settle()
     this.emitMessagesChange()
   }
 
@@ -3129,7 +3140,6 @@ export class StreamProcessor {
       // A new run owes its own stream end. A client that only watches never
       // resets between runs, so without this only its first run would end.
       this.streamEndEmitted = false
-      this.markRunStart()
     }
     this.toolTurnRunId = undefined
     this.activeRuns.add(chunk.runId)
@@ -4094,7 +4104,7 @@ export class StreamProcessor {
           (m) =>
             m.role === 'assistant' &&
             isWhitespaceOnlyMessage(m) &&
-            this.wroteThisRun(m),
+            this.wroteThisTurn(m),
         )
         .map((m) => m.id),
     )
@@ -4104,12 +4114,15 @@ export class StreamProcessor {
     }
 
     // The stream end reports the last assistant message the chat shows, once
-    // per run, also when a snapshot replaced the streamed messages.
+    // per run, also when a snapshot replaced the streamed messages, and only
+    // when this turn wrote it: a turn that wrote none (a bare RUN_FINISHED,
+    // or a blank answer swept above) does not report an earlier turn again.
     const lastShown = this.messages.findLast((m) => m.role === 'assistant')
-    if (lastShown && !this.streamEndEmitted) {
+    if (lastShown && this.wroteThisTurn(lastShown) && !this.streamEndEmitted) {
       this.streamEndEmitted = true
       this.events.onStreamEnd?.(lastShown)
     }
+    this.settle()
   }
 
   /**
@@ -4120,7 +4133,7 @@ export class StreamProcessor {
    */
   private restoreBlankCardHosts(): void {
     for (const message of [...this.messages]) {
-      if (!this.wroteThisRun(message)) continue
+      if (!this.wroteThisTurn(message)) continue
       const hostId = routedHostId(message)
       const isBlankAnswer =
         hostId !== undefined &&
@@ -4267,7 +4280,6 @@ export class StreamProcessor {
     this.hasError = false
     this.isDone = false
     this.streamEndEmitted = false
-    this.markRunStart()
     this.chunkStrategy.reset?.()
   }
 

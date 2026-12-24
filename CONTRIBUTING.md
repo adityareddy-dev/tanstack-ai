@@ -234,8 +234,7 @@ Never weaken an oracle. Do not add a skip, a `test.fails`, or a loosened expecta
 
 1. Name the file `packages/<pkg>/tests/<name>.oracle.test.ts`. When the package's `vite.config.ts` includes `tests/**/*.test.ts`, `test:lib` also runs the file.
 2. Copy `packages/ai/vitest.oracle.config.ts` into the package. It selects only the oracle files.
-3. Add the script `"test:oracles": "vitest run --config vitest.oracle.config.ts"` to the package's `package.json`.
-4. Add a `part` line for each owned source file to `oracleGapCheck` in `.source/oracle-gap-check.ts`: the project name, the package folder, the source file, and the workspace packages to build first. Then add one cell for each new part to the `matrix` of the `oracles` job in `.source/workflows/pr.ts` and of the `sweep` job in `.source/workflows/oracles-sweep.ts`.
+3. Add a `part` line for each owned source file to `oracleGapCheck` in `.source/oracle-gap-check.ts`: the project name, the package folder, the source file, and the workspace packages to build first. Then add one cell for each new part to the `matrix` of the `oracles` job in `.source/workflows/pr.ts` and of the `sweep` job in `.source/workflows/oracles-sweep.ts`.
 
 For the agent workflow and the oracle skills, read the oracles block in [AGENTS.md](./AGENTS.md).
 

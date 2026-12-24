@@ -59,6 +59,7 @@ import {
   subagentHostMessageId,
 } from '../../utilities/subagent-wire'
 import { withDurabilityBatchHint } from '../../utilities/durability-batch'
+import { modelCallStepName } from '../../utilities/model-call-step'
 import { normalizeStreamChunk } from '../../utilities/normalize-stream-chunk'
 import { isRedactedThinkingId } from '../../utilities/reasoning-encrypted-value'
 import { restorePublicUsage } from '../../utilities/restore-inbound-chunk'
@@ -2610,19 +2611,6 @@ class TextEngine<
   }
 
   /**
-   * The AG-UI step of one model call. STEP_STARTED goes out before the
-   * call's first output event, so a call that only fails has no step.
-   * STEP_FINISHED goes out when the call's RUN_FINISHED arrives, before
-   * middleware sees it, and carries its metadata (finish reason, model,
-   * response id): a client puts that on the call's messages and starts the
-   * next call on a new message.
-   *
-   * On a takeover, the adapter replays the stored prefix as chunks marked
-   * with `asStoredReplay`. A step event that a stored chunk opens or closes
-   * is in the event log too (it went out just before that chunk), so it gets
-   * the same mark: the log and the live stream do not get it a second time.
-   */
-  /**
    * The run's RUN_STARTED goes out before any other event of the run: the
    * adapter's own, or one chat() makes when the adapter sends none (or fails
    * first). On a takeover, a stored chunk means the event log holds the
@@ -2638,9 +2626,22 @@ class TextEngine<
     yield* this.emitSyntheticRunStarted(this.createSyntheticFinishedEvent())
   }
 
+  /**
+   * The AG-UI step of one model call. STEP_STARTED goes out before the
+   * call's first output event, so a call that only fails has no step.
+   * STEP_FINISHED goes out when the call's RUN_FINISHED arrives, before
+   * middleware sees it, and carries its metadata (finish reason, model,
+   * response id): a client puts that on the call's messages and starts the
+   * next call on a new message.
+   *
+   * On a takeover, the adapter replays the stored prefix as chunks marked
+   * with `asStoredReplay`. A step event that a stored chunk opens or closes
+   * is in the event log too (it went out just before that chunk), so it gets
+   * the same mark: the log and the live stream do not get it a second time.
+   */
   private modelStep() {
     const engine = this
-    const stepName = `model-call-${++this.modelCallCount}`
+    const stepName = modelCallStepName(++this.modelCallCount)
     let open = false
     const sameReplay = <TChunk extends object>(
       trigger: AdapterYieldChunk,

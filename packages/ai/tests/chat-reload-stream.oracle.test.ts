@@ -7,7 +7,7 @@
  *
  * ```ts
  * chat({ outputSchema, stream: true })          // → RUN_STARTED first; one STEP_STARTED … STEP_FINISHED per model call
- * new StreamProcessor({ events })               // → onMessagesChange only on a change; onStreamEnd at the RUN_FINISHED that ends the run, with the last shown assistant message
+ * new StreamProcessor({ events })               // → onMessagesChange only on a change; onStreamEnd at the RUN_FINISHED that ends the run, with the last shown assistant message when the run wrote it
  * ctx.emitCustomEvent('ui-resource', value)     // → one part per key; none when malformed
  * processor.processChunk(foreignUiResource)     // → on the owner, else the active message, once per key
  * adapter chunk { subagentRunId }               // → never in the parent's own message
@@ -16,8 +16,9 @@
  * ```
  *
  * Why does a later model call's thinking open a message of its own? The
- * processor seals an assistant message at `STEP_FINISHED`, so every model
- * call must be one step, and the stream must start with its one
+ * processor seals an assistant message at the `STEP_FINISHED` of a model
+ * call (a step named by `modelCallStepName`; another server's node steps
+ * end no message), so every model call must be one step, and the stream must start with its one
  * `RUN_STARTED`: a step that starts late, or an adapter's own steps, would
  * put two calls in one message.
  *
@@ -32,7 +33,10 @@
  * stream is the event log the client reads, and a step that a stored chunk
  * opens or closes is stored too (`TextEngine.modelStep`). `onMessagesChange` fires only
  * on a change, and `onStreamEnd` fires once with the last assistant message
- * the chat shows, never a dropped blank one (decision, 2026-12-16), while
+ * the chat shows, never a dropped blank one (decision, 2026-12-16), and only
+ * when the request wrote that message: after a blank answer that the chat
+ * drops, the earlier answer is not reported again (decision by Tom
+ * Beckenham, GitHub tombeckenham, 2026-12-25). It fires while
  * the processor reads the `RUN_FINISHED` that ends the run; a failed run
  * ends at the stream close (decision, 2026-12-22). A
  * ui-resource emission shows as one part per key (tool call id, tool name,
@@ -78,6 +82,7 @@ import {
   CHILD_THINKING,
   harnessCallMessageId,
   hasHarnessChild,
+  takesBlankTurn,
   lastCallFails,
   reading,
   seen,
@@ -85,7 +90,6 @@ import {
   setupFailure,
   STREAM_CLOSE,
   uiPartsOf,
-  joinsLate,
   withHarnessFirst,
   withStreamEnds,
 } from './chat-reload.oracle-model'
@@ -201,9 +205,9 @@ oracleProperty<History, Expected>({
   id: 'chat-reload/foreign-ui-resource',
   law: {
     statement:
-      'For every ui-resource event of an AG-UI stream, the resource attaches once per key (tool call id, tool name, uri) to the message that owns its tool call, or, when no message owns it, to the active assistant message; with no message to attach to, the event is dropped with a console warning. Each assistant message of the stream carries the model and response id that its call RUN_FINISHED names.',
+      'For every ui-resource event of an AG-UI stream, the resource attaches once per key (tool call id, tool name, uri) to the message that owns its tool call, or, when no message owns it, to the active assistant message; with no message to attach to, the event is dropped with a console warning. Each assistant message of the stream carries the model and response id that its call RUN_FINISHED names, and a step that chat() did not make (one per graph node, as AG-UI allows) neither ends a message nor drops that metadata: each TEXT_MESSAGE_START is one message with its whole text.',
     authority:
-      'Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-15: keep the fallback; a ui-resource event of a foreign AG-UI stream whose tool call is unmapped attaches to the active assistant message, once per key; the fallback paths, including the warning for a dropped event, are covered. docs/mcp/apps.md: the widget goes on the assistant message as a ui-resource part. 2026-12-16: the foreign-stream law checks the per-call message metadata (model, responseId) merged from RUN_FINISHED.',
+      'Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-15: keep the fallback; a ui-resource event of a foreign AG-UI stream whose tool call is unmapped attaches to the active assistant message, once per key; the fallback paths, including the warning for a dropped event, are covered. docs/mcp/apps.md: the widget goes on the assistant message as a ui-resource part. 2026-12-16: the foreign-stream law checks the per-call message metadata (model, responseId) merged from RUN_FINISHED. Decision by Tom Beckenham (GitHub tombeckenham), 2026-12-25: StreamProcessor seals a message only at the STEP_FINISHED of a chat() model call; AG-UI says a step can be any node of a framework, so another step changes no message.',
     limits: [
       'Foreign streams have one run (one call) with plain text messages and tool-call starts; every event has tool name "w". The warning is counted, not read.',
       CROWDED_CHAT_LIMIT,
@@ -253,11 +257,14 @@ oracleProperty<History, Expected>({
               {
                 model: m.metadata?.tanstack?.model,
                 responseId: m.metadata?.tanstack?.responseId,
+                text: m.parts
+                  .map((p) => (p.type === 'text' ? p.content : ''))
+                  .join(''),
               },
             ]),
         ),
         expected.foreign.calls,
-        'a message lacks the model or response id of the call that made it',
+        'a message lacks the model or response id of the call that made it, or a step that chat() did not make split or ended it',
       ) ??
       pass
     )
@@ -334,7 +341,7 @@ oracleProperty<History, Expected>({
     statement:
       "For every chat() run, the public stream starts with its one RUN_STARTED, so every event of the run comes after it, also in a resumed request; and each model call that sends output is one AG-UI step: STEP_STARTED before its first model event, its model events inside, and STEP_FINISHED with the same stepName and the call finish reason before the next step or RUN_FINISHED. On a durable takeover the stream is the event log the client reads: the first host's chunks, then each chunk the second host does not mark as stored; the log has one RUN_STARTED also when the adapter sends none. When the adapter sends its RUN_STARTED before any other event of a request, the stream's RUN_STARTED is that one, with the adapter's own fields such as the model name (in metadata.tanstack).",
     authority:
-      'Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-17 (seventeenth round): in a resumed request RUN_STARTED comes first; every event of a run comes after its RUN_STARTED; the histories include a takeover of an adapter that sends no RUN_STARTED. 2026-12-16: this law is adopted; chat() emits STEP_STARTED / STEP_FINISHED around each model call, with that call finishReason, model and responseId on STEP_FINISHED, drops the step events an adapter sends itself, and StreamProcessor seals an assistant message on STEP_FINISHED. 2026-12-15: RUN_STARTED comes first, also in outputSchema runs. TextEngine.modelStep: on a takeover, a step event that a stored chunk opens or closes is in the event log too, so the log does not get it a second time (test "marks the step events of a replayed stored prefix as stored too" in chat.test.ts). 2026-12-21 (eighteenth round, D17): the public RUN_STARTED keeps the own fields of the adapter, such as the model name; docs/adapters/anthropic.md: RUN_STARTED names the model of the call; docs/chat/stream-events.md: if the adapter does not send RUN_STARTED first, chat() sends its own, and TanStack extras live under metadata.tanstack.',
+      'Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-17 (seventeenth round): in a resumed request RUN_STARTED comes first; every event of a run comes after its RUN_STARTED; the histories include a takeover of an adapter that sends no RUN_STARTED. 2026-12-16: this law is adopted; chat() emits STEP_STARTED / STEP_FINISHED around each model call, with that call finishReason, model and responseId on STEP_FINISHED, drops the step events an adapter sends itself, and StreamProcessor seals an assistant message on STEP_FINISHED. Decision by Tom Beckenham (GitHub tombeckenham), 2026-12-25: only the STEP_FINISHED of a chat() model call (its stepName from modelCallStepName) seals a message. 2026-12-15: RUN_STARTED comes first, also in outputSchema runs. TextEngine.modelStep: on a takeover, a step event that a stored chunk opens or closes is in the event log too, so the log does not get it a second time (test "marks the step events of a replayed stored prefix as stored too" in chat.test.ts). 2026-12-21 (eighteenth round, D17): the public RUN_STARTED keeps the own fields of the adapter, such as the model name; docs/adapters/anthropic.md: RUN_STARTED names the model of the call; docs/chat/stream-events.md: if the adapter does not send RUN_STARTED first, chat() sends its own, and TanStack extras live under metadata.tanstack.',
     limits: [
       'A failed model call ends the run with RUN_ERROR and no STEP_FINISHED; only the last model call of a run fails in these histories. A takeover replays the first model call of the first request, and the log ends right after one of its chunks. A log that ends with a step event the first host saved before the next chunk is not generated: the second host sends that step event again, so the log has it twice (waiting for the maintainer).',
       CROWDED_CHAT_LIMIT,
@@ -475,9 +482,9 @@ oracleProperty<History, Expected>({
   id: 'chat-reload/stream-end',
   law: {
     statement:
-      'For every chat() run, failed or not, StreamProcessor fires onMessagesChange only when the messages changed, and fires onStreamEnd exactly once with the last assistant message the chat shows whenever it shows one, never with a dropped one; it does not fire only when the chat shows no assistant message. It fires while the processor reads the RUN_FINISHED that ends the run (a stop, an interrupt, or a loop stop), not later at the stream close; a failed run (RUN_ERROR) and a tool turn that hands its calls to the client end at the stream close. This holds also when the client gets the stream end of a request that middleware ended after its resumed tools a second time (a replay after a reconnect). A late snapshot that comes after the run with no run open starts a stream of its own: its stream end fires onStreamEnd once more, at its close, with the last assistant message the snapshot shows.',
+      'For every chat() run, failed or not, StreamProcessor fires onMessagesChange only when the messages changed, and fires onStreamEnd exactly once with the last assistant message the chat shows when the request wrote it, never with a dropped one; it does not fire when the chat shows no assistant message, or when the request wrote none (a blank answer that the chat drops leaves an earlier answer last, and that answer is not reported again). It fires while the processor reads the RUN_FINISHED that ends the run (a stop, an interrupt, or a loop stop), not later at the stream close; a failed run (RUN_ERROR) and a tool turn that hands its calls to the client end at the stream close. This holds also when the client gets the stream end of a request that middleware ended after its resumed tools a second time (a replay after a reconnect). A late snapshot that comes after the run, with no run open, is a load, as setMessages: no turn wrote it, so its stream end fires no onStreamEnd.',
     authority:
-      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-16: onMessagesChange fires only when the messages changed; onStreamEnd fires exactly once with the last shown assistant message whenever one exists, and does not fire only when none is shown. 2026-12-21 (twenty-first round): a history where the same loop-stopped RUN_FINISHED reaches the processor twice, judged by this law; a history where a run ends, a late snapshot comes, and then the stream ends. 2026-12-22 (twenty-third round): onStreamEnd fires while the processor reads the RUN_FINISHED that ends the run (a stop, an interrupt, or a loop stop), not later at the stream close. A failed run (RUN_ERROR) and a tool turn that hands its calls to the client still end at the stream close. Authority: chat() ('A last one tells the client that the loop, not the model, ended the run') and ChatClient, which waits for onStreamEnd on subscribe/send sockets ('Subscribe/send sockets still wait for a request-ending terminal').",
+      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-16: onMessagesChange fires only when the messages changed; onStreamEnd fires exactly once with the last shown assistant message whenever one exists, and does not fire only when none is shown. 2026-12-21 (twenty-first round): a history where the same loop-stopped RUN_FINISHED reaches the processor twice, judged by this law; a history where a run ends, a late snapshot comes, and then the stream ends. Decision by Tom Beckenham (GitHub tombeckenham), 2026-12-25: onStreamEnd reports only an assistant message the request wrote; a request that writes none fires no onStreamEnd, so ChatClient.onFinish never reports an earlier turn again (ChatClient ends the request at its RUN_FINISHED, #421). A turn counts what changed since the last stream end or load, so the client's own answer between runs (an approval) is part of the next turn, and a snapshot with no run open is a load, as setMessages, not a turn. 2026-12-22 (twenty-third round): onStreamEnd fires while the processor reads the RUN_FINISHED that ends the run (a stop, an interrupt, or a loop stop), not later at the stream close. A failed run (RUN_ERROR) and a tool turn that hands its calls to the client still end at the stream close. Authority: chat() ('A last one tells the client that the loop, not the model, ended the run') and ChatClient, which waits for onStreamEnd on subscribe/send sockets ('Subscribe/send sockets still wait for a request-ending terminal').",
     limits: [
       'Only the last model call of a run fails in these histories.',
       'chat() hands a client tool call over with an interrupt, so no history ends on a tool turn that hands its calls to the client.',
@@ -508,13 +515,16 @@ oracleProperty<History, Expected>({
       at: string
     }>
     // Exactly once with the last assistant message the chat shows, both when
-    // it fires and at the end; never when the chat shows none. It fires
+    // it fires and at the end; never when the chat shows none, and never
+    // when the last request wrote none (its blank answer is dropped). It fires
     // while the processor reads the RUN_FINISHED that ends the run; a failed
-    // run ends at the stream close. A late snapshot's stream reports once
-    // more, at its own close.
+    // run ends at the stream close. A late snapshot with no run open is a
+    // load, so its stream reports nothing.
     const last = live.findLast((m) => m.role === 'assistant')?.id
     const end = (at: string) =>
-      last === undefined ? [] : [{ id: last, lastShown: last, at }]
+      last === undefined || takesBlankTurn(plan)
+        ? []
+        : [{ id: last, lastShown: last, at }]
     const fails = expected.runErrors.length > 0
     const own = end(fails ? STREAM_CLOSE : EventType.RUN_FINISHED)
     return (
@@ -522,7 +532,7 @@ oracleProperty<History, Expected>({
         'stream ends',
         STREAM_END,
         ends,
-        joinsLate(plan) ? [...own, ...end(STREAM_CLOSE)] : own,
+        own,
         'onStreamEnd did not fire once, when the run ends, with the last shown assistant message',
       ) ?? pass
     )
@@ -549,6 +559,54 @@ oracleProperty<History, Expected>({
             ? { ...o, value: [{ id: 'dropped', lastShown: 'dropped' }] }
             : o,
         ),
+    },
+    {
+      // A late snapshot of the same chat reports the run's answer again.
+      name: 'a late snapshot reports the answer again',
+      law: STREAM_END,
+      history: {
+        constructed: 'a late snapshot after the run, then the stream ends',
+      },
+      corrupt: (trace) => {
+        const live = trace.find((o) => o.checkpoint === 'live chat')
+          ?.value as Chat
+        const last = live.findLast((m) => m.role === 'assistant')?.id ?? ''
+        return trace.map((o) =>
+          o.checkpoint === 'stream ends'
+            ? {
+                ...o,
+                value: [
+                  ...(o.value as Array<object>),
+                  { id: last, lastShown: last, at: STREAM_CLOSE },
+                ],
+              }
+            : o,
+        )
+      },
+    },
+    {
+      // The earlier answer reported again after a request that wrote none.
+      name: 'onStreamEnd reports an earlier answer after a blank turn',
+      law: STREAM_END,
+      history: {
+        constructed:
+          'the user sends another message and the model answers blank',
+      },
+      corrupt: (trace) => {
+        const live = trace.find((o) => o.checkpoint === 'live chat')
+          ?.value as Chat
+        const last = live.findLast((m) => m.role === 'assistant')?.id ?? ''
+        return trace.map((o) =>
+          o.checkpoint === 'stream ends'
+            ? {
+                ...o,
+                value: [
+                  { id: last, lastShown: last, at: EventType.RUN_FINISHED },
+                ],
+              }
+            : o,
+        )
+      },
     },
     {
       // The loop-stopped RUN_FINISHED read as a tool turn that waits for the

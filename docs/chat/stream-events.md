@@ -275,8 +275,9 @@ The rules for steps:
 - `STEP_FINISHED` comes when the model call ends. Its `metadata.tanstack` has the `finishReason`, `model`, and `responseId` of that call.
 - The `RUN_FINISHED` of a subagent run does not end the step of the parent.
 - `chat()` owns the step boundaries. It drops `STEP_STARTED` and `STEP_FINISHED` events that an adapter sends.
+- Middleware sees the step events in `onChunk`. Each model call adds two chunks, so `chunkIndex` counts them too.
 
-`StreamProcessor` and `useChat` end the assistant message on `STEP_FINISHED`. The text or thinking of the next model call goes into a new message.
+`StreamProcessor` and `useChat` end the assistant message on the `STEP_FINISHED` of a model call. The text or thinking of the next model call goes into a new message. A step with another name, for example one step for each node of an AG-UI graph server, does not end the message.
 
 On the server, read the result of each model call:
 
@@ -320,8 +321,8 @@ Pass `events` to `StreamProcessor` to see the messages while the chunks arrive:
 
 - `onMessagesChange` runs only when the messages change. A chunk that changes nothing does not call it, for example a loop-stopped `RUN_FINISHED` that comes a second time after a reconnect.
 - `onStreamEnd` runs one time for each run. It gets the last assistant message that the chat shows. This is also true when a `MESSAGES_SNAPSHOT` replaced the streamed messages, for example at an interrupt.
-- If the run shows no assistant message, `onStreamEnd` does not run.
-- A `MESSAGES_SNAPSHOT` that comes after the run, with no run open, starts a stream of its own. Its stream end runs `onStreamEnd` once more, with the last assistant message that the snapshot shows.
+- If the run wrote no assistant message, `onStreamEnd` does not run. For example, a blank answer is removed, so the answer of an earlier turn is last. `onStreamEnd` does not report that answer again.
+- A `MESSAGES_SNAPSHOT` that comes with no run open loads the chat, as `setMessages` does. Its stream end does not run `onStreamEnd`.
 - At the end of a run, an assistant message with only blank text is removed. A reload does not show it either. If the run failed, the message stays.
 
 On the server:

@@ -68,6 +68,7 @@ part @tanstack/ai packages/ai src/activities/chat/index.ts @tanstack/ai-utils,@t
 part @tanstack/ai packages/ai src/activities/chat/stream/processor.ts @tanstack/ai-utils,@tanstack/ai-event-client
 part @tanstack/ai packages/ai src/activities/chat/messages.ts @tanstack/ai-utils,@tanstack/ai-event-client
 part @tanstack/ai packages/ai src/utilities/subagent-wire.ts @tanstack/ai-utils,@tanstack/ai-event-client
+part @tanstack/ai packages/ai src/utilities/model-call-step.ts @tanstack/ai-utils,@tanstack/ai-event-client
 part @tanstack/ai-persistence packages/ai-persistence src/subagent-runs.ts @tanstack/ai
 exit "$failed"
 `

@@ -284,7 +284,7 @@ export function storedSubagentInfo(
   return wireSubagentInfo(messages[0])
 }
 
-function messageRunId(message: UIMessage) {
+export function messageRunId(message: UIMessage) {
   const metadata = message.metadata
   if (!metadata || typeof metadata !== 'object') return
   const tanstack = metadata.tanstack

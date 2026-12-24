@@ -319,6 +319,10 @@ export interface History {
   /** The client gets the last request's RUN_FINISHED a second time (a
    * stream end replayed after a reconnect). */
   replaysEnd: boolean
+  /** After a run that ends with an answer, the user sends another message
+   * and the model answers it with only blank text, which the chat drops:
+   * that request writes no assistant message. */
+  blankTurn: boolean
 }
 
 /** The user's answer to the gate call's approval, and the value the gate
@@ -399,11 +403,15 @@ function approvals(asides: ReadonlyArray<Aside>) {
  * One step of a foreign AG-UI stream (a server that is not `chat()`): a new
  * assistant message `a<n>` that may own tool call `c<n>`, or a ui-resource
  * event that names its own tool call id. `c0` and `c1` are mapped once
- * message 0 or 1 owns them; `f1` and `f2` are never mapped.
+ * message 0 or 1 owns them; `f1` and `f2` are never mapped. A node step is
+ * an AG-UI step of the server's own (one graph node, as LangGraph sends
+ * them), which `chat()` did not make: inside the last message, before its
+ * end, or between messages.
  */
 type ForeignStep =
   | { kind: 'message'; call: boolean; late: boolean }
   | { kind: 'ui'; toolCallId: string; uri: string; broken: Broken | null }
+  | { kind: 'node'; inside: boolean }
 
 const hasNegativeZero = (value: unknown): boolean =>
   Object.is(value, -0) ||
@@ -679,6 +687,7 @@ const foreignStep: fc.Arbitrary<ForeignStep> = fc.oneof(
       { arbitrary: fc.constantFrom(...BROKEN), weight: 1 },
     ),
   }),
+  fc.record({ kind: fc.constant('node' as const), inside: fc.boolean() }),
 )
 
 const historyFields = {
@@ -725,6 +734,7 @@ const historyFields = {
   strayRow: fc.constant('none' as const),
   lateSnapshot: fc.constant(false),
   replaysEnd: fc.constant(false),
+  blankTurn: fc.constant(false),
   approval: approvals(ASIDES),
 }
 
@@ -767,6 +777,7 @@ export const historyWithStreamEnds: fc.Arbitrary<History> = fc.record({
   stopsAfterResume: fc.boolean(),
   lateSnapshot: fc.boolean(),
   replaysEnd: fc.boolean(),
+  blankTurn: fc.boolean(),
 })
 
 /** The histories of the user-content law: also a user message with no
@@ -1020,6 +1031,18 @@ export const STREAM_CLOSE = 'stream close'
  * twice. */
 const replaysEnd = (plan: History) => plan.replaysEnd && stopsAfterResume(plan)
 
+/** After a run that ends with an answer and waits on nothing, the user sends
+ * another message and the model answers it blank. */
+export const takesBlankTurn = (plan: History) =>
+  plan.blankTurn &&
+  !lastCallFails(plan) &&
+  plan.ending.clientCalls.length === 0 &&
+  plan.ending.structured === null &&
+  plan.approval === null &&
+  !hasHarnessChild(plan) &&
+  !joinsLate(plan) &&
+  !replaysEnd(plan)
+
 /** The tool calls of the round run (a cut answer's calls never run). */
 export const runsTools = (r: Round) => !r.cut
 
@@ -1207,6 +1230,7 @@ const STATES = [
   'a stray row of another role carries the gate call id',
   'a late snapshot after the run, then the stream ends',
   'the stream end of a request that middleware ends comes twice',
+  'the user sends another message and the model answers blank',
 ] as const
 
 const isObject = (value: Json): value is { [k: string]: Json } =>
@@ -1265,6 +1289,7 @@ function reachedStates(planned: History): Array<string> {
   if (storesChat(planned) && strayOf(plan) !== 'none') states.push(STATES[76])
   if (joinsLate(plan)) states.push(STATES[77])
   if (replaysEnd(plan)) states.push(STATES[78])
+  if (takesBlankTurn(plan)) states.push(STATES[79])
   if (
     planned.approval?.aside === 'client later' &&
     planned.approval.via === 'messages'
@@ -2404,6 +2429,9 @@ const constructedHistories = [
         clientRuns: true,
       },
       storedChat: true,
+      // A stray row has histories of its own: here the reply row is the
+      // store's only row of the gate.
+      strayRow: 'none',
     }),
   })),
   {
@@ -2791,8 +2819,11 @@ export interface Expected {
   foreign: {
     parts: { [id: string]: Array<unknown> }
     dropped: number
-    /** Message id → the model and response id of the call that made it. */
-    calls: { [id: string]: { model: string; responseId: string } }
+    /** Message id → the model and response id of the call that made it, and
+     * the message's whole text. */
+    calls: {
+      [id: string]: { model: string; responseId: string; text: string }
+    }
   }
   /** The finish reason of each model call that sends output, in order. */
   steps: Array<string>
@@ -2943,7 +2974,7 @@ function foreignTargets(steps: Array<ForeignStep>) {
       active = `a${messages}`
       if (step.call) owners.set(`c${messages}`, active)
       messages++
-    } else if (step.broken === null) {
+    } else if (step.kind === 'ui' && step.broken === null) {
       const owner = owners.get(step.toolCallId)
       targets.push({ step, owner, active, target: owner ?? active })
     }
@@ -2980,12 +3011,19 @@ function foreignModel(steps: Array<ForeignStep>): Expected['foreign'] {
     })
   }
   // RUN_FINISHED puts the call's model and response id on each message the
-  // call made.
-  const messages = steps.filter((step) => step.kind === 'message')
+  // call made. A step that chat() did not make (a graph node) neither ends a
+  // message nor drops the call's metadata: each message keeps its whole
+  // text, 'hi' once more for each node step inside it.
+  const texts: Array<string> = []
+  for (const step of steps) {
+    if (step.kind === 'message') texts.push('hi')
+    else if (step.kind === 'node' && step.inside && texts.length > 0)
+      texts[texts.length - 1] += 'hi'
+  }
   const calls = Object.fromEntries(
-    messages.map((_, n) => [
+    texts.map((text, n) => [
       `a${n}`,
-      { model: 'foreign', responseId: FOREIGN_RESPONSE },
+      { model: 'foreign', responseId: FOREIGN_RESPONSE, text },
     ]),
   )
   return { parts, dropped, calls }
@@ -3118,8 +3156,9 @@ function childRun(kind: History['harnessChild'], threadId: string | undefined) {
       description: 'Helps',
     },
     { ...at, ...run, type: EventType.RUN_STARTED },
-    // The child's own model call is its own step.
-    { ...at, type: EventType.STEP_STARTED, stepName: 'sa-step' },
+    // The child's own model call is its own step. Only chat() sends steps,
+    // so the child's step is a chat() model call's, named as chat() names it.
+    { ...at, type: EventType.STEP_STARTED, stepName: 'model-call-1' },
     ...(thinks ? thinking : []),
     {
       ...at,
@@ -3139,7 +3178,7 @@ function childRun(kind: History['harnessChild'], threadId: string | undefined) {
     {
       ...at,
       type: EventType.STEP_FINISHED,
-      stepName: 'sa-step',
+      stepName: 'model-call-1',
       metadata: { tanstack: { finishReason } },
     },
     { ...at, ...run, type: EventType.RUN_FINISHED, finishReason },
@@ -4196,6 +4235,22 @@ async function runAndReload(
     // A stream end replayed after a reconnect: the same loop-stopped
     // RUN_FINISHED of the request that middleware ended, again.
     if (replaysEnd(plan) && lastRunFinished !== undefined) feed(lastRunFinished)
+    // The user sends another message, as ChatClient does, and the model
+    // answers it blank: the chat drops the blank answer, so this request
+    // writes no assistant message, and its stream end is the one judged.
+    if (takesBlankTurn(plan)) {
+      processor.addUserMessage('again')
+      processor.prepareAssistantMessage()
+      streamEnds.length = 0
+      const blank = fakeText()
+      blank.setResponses([{ text: '\n' }])
+      await request({
+        runId: 'run-blank',
+        adapter: blank,
+        messages: processor.getMessages(),
+        middleware: [],
+      })
+    }
     // A client that joins late gets the chat as a snapshot with no run open,
     // and then the stream ends.
     if (joinsLate(plan)) {
@@ -4410,7 +4465,29 @@ function runForeign(
 ) {
   const at = { model: 'foreign', timestamp: 0 }
   let messages = 0
-  const events = steps.flatMap((step): Array<StreamChunk> => {
+  const events: Array<StreamChunk> = []
+  const node = (): Array<StreamChunk> => [
+    { ...at, type: EventType.STEP_STARTED, stepName: 'node' },
+    { ...at, type: EventType.STEP_FINISHED, stepName: 'node' },
+  ]
+  for (const step of steps) events.push(...eventsOf(step))
+  function eventsOf(step: ForeignStep): Array<StreamChunk> {
+    if (step.kind === 'node') {
+      // Inside the last message: the node's step, then more of its text,
+      // before its TEXT_MESSAGE_END.
+      const end = events.findLastIndex(
+        (e) => e.type === EventType.TEXT_MESSAGE_END,
+      )
+      if (!step.inside || end === -1) return node()
+      const messageId = `a${messages - 1}`
+      events.splice(end, 0, ...node(), {
+        ...at,
+        type: EventType.TEXT_MESSAGE_CONTENT,
+        messageId,
+        delta: 'hi',
+      })
+      return []
+    }
     if (step.kind === 'ui')
       return [
         {
@@ -4443,7 +4520,7 @@ function runForeign(
       { ...at, type: EventType.TEXT_MESSAGE_END, messageId },
       ...(step.call ? toolCall(`c${n}`, messageId) : []),
     ]
-  })
+  }
   const warnings: Array<unknown> = []
   const warn = vi.spyOn(console, 'warn').mockImplementation((message) => {
     warnings.push(message)
@@ -4604,6 +4681,8 @@ const STRAY_ROW = STATES[76]
 const LATE_SNAPSHOT = STATES[77]
 /** A stream end that comes twice: only the stream-end law runs it. */
 const REPLAYED_END = STATES[78]
+/** A blank answer to a later message: only the stream-end law runs it. */
+const BLANK_TURN = STATES[79]
 /** The states only one law's own histories enter. */
 const ONE_LAW_STATES: ReadonlyArray<string> = [
   NO_PARTS,
@@ -4614,6 +4693,7 @@ const ONE_LAW_STATES: ReadonlyArray<string> = [
   STRAY_ROW,
   LATE_SNAPSHOT,
   REPLAYED_END,
+  BLANK_TURN,
 ]
 
 const history$ = {
@@ -4828,11 +4908,15 @@ export const withStreamEnds = {
     ),
     LATE_SNAPSHOT,
     REPLAYED_END,
+    BLANK_TURN,
   ],
   measured: [
     CROWDED,
     ...ONE_LAW_STATES.filter(
-      (state) => state !== LATE_SNAPSHOT && state !== REPLAYED_END,
+      (state) =>
+        state !== LATE_SNAPSHOT &&
+        state !== REPLAYED_END &&
+        state !== BLANK_TURN,
     ),
   ],
   constructed: [
@@ -4842,6 +4926,7 @@ export const withStreamEnds = {
         ...c.build(g),
         lateSnapshot: false,
         replaysEnd: false,
+        blankTurn: false,
       }),
     })),
     {
@@ -4851,6 +4936,19 @@ export const withStreamEnds = {
         ...g,
         ending: { ...g.ending, fails: false },
         lateSnapshot: true,
+      }),
+    },
+    {
+      name: 'the user sends another message and the model answers blank',
+      enters: [BLANK_TURN],
+      build: (g: History): History => ({
+        ...g,
+        ending: plainAnswer,
+        approval: null,
+        harnessChild: 'none',
+        lateSnapshot: false,
+        replaysEnd: false,
+        blankTurn: true,
       }),
     },
     {

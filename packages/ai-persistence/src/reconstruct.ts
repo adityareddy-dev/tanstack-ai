@@ -5,7 +5,11 @@ import {
 } from '@tanstack/ai'
 import type { ModelMessage, TerminalRunStatus, UIMessage } from '@tanstack/ai'
 import { isChatOwnedPendingInterrupt } from './interrupt-ownership'
-import { attachSubagentCards, withPendingApprovals } from './subagent-runs'
+import {
+  attachSubagentCards,
+  messageRunId,
+  withPendingApprovals,
+} from './subagent-runs'
 import { validateReconstructChatStores } from './types'
 import type {
   AIPersistence,
@@ -345,16 +349,32 @@ function pageFromCursor(cursor: string | undefined) {
   return truncatedPage(cursor)
 }
 
+/**
+ * The newest `pageSize` UI messages. A window that starts at main's answer
+ * to a handoff also takes that run's host row just before it: the reload
+ * puts the run's cards on the answer and drops the host row, so the two
+ * must be on one page.
+ */
 function newestUiWindow(messages: Array<UIMessage>, pageSize: number) {
-  const truncated = messages.length > pageSize
-  if (!truncated) {
+  let start = messages.length - pageSize
+  if (start > 0 && hostsAnswer(messages[start - 1], messages[start])) start--
+  if (start <= 0) {
     return { messages, page: completePage() }
   }
-  const uiWindow = messages.slice(messages.length - pageSize)
+  const uiWindow = messages.slice(start)
   return {
     messages: uiWindow,
     page: pageFromCursor(uiWindow[0]?.id),
   }
+}
+
+/** The host row of the run whose answer `answer` is. */
+function hostsAnswer(
+  host: UIMessage | undefined,
+  answer: UIMessage | undefined,
+) {
+  const runId = host && messageRunId(host)
+  return runId !== undefined && answer?.metadata?.tanstack?.run?.id === runId
 }
 
 function uiBeforeCursor(messages: Array<UIMessage>, cursor: string) {

@@ -14,7 +14,7 @@ export default defineWorkflow('oracles-sweep', {
   // The gap check holds every oracle test in memory: the default size ran out of memory.
   size: 'xlarge',
   // One cell for each `part` line of the gap check script in .source/oracle-gap-check.ts.
-  matrix: { shard: [1, 2, 3, 4, 5] },
+  matrix: { shard: [1, 2, 3, 4, 5, 6] },
   env: { NX_NO_CLOUD: 'true' },
   egress: [
     'registry.npmjs.org',
