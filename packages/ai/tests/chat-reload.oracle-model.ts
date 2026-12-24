@@ -3507,7 +3507,7 @@ const STOP_AFTER_TOOLS: ChatMiddleware = {
 /** The middleware of a takeover's second host: a chunk marked as the replay
  * of a stored one is in the log already, so the stream drops it, as
  * `withSandbox` does. */
-const DROP_STORED_REPLAYS: ChatMiddleware = {
+export const DROP_STORED_REPLAYS: ChatMiddleware = {
   name: 'drop-stored-replays',
   onChunk: (_ctx, chunk) => (isStoredReplayChunk(chunk) ? null : undefined),
 }

@@ -73,6 +73,7 @@ import { chat } from '../src/activities/chat/index'
 import { EventType } from '../src/types'
 import type { AnyTextAdapter } from '../src/activities/chat/adapter'
 import type { StreamChunk } from '../src/types'
+import { asStoredReplay } from '../src/utilities/stored-replay'
 import {
   CROWDED_CHAT_LIMIT,
   CHILD_ANSWER,
@@ -80,6 +81,7 @@ import {
   CHILD_STOP,
   CHILD_TEXT,
   CHILD_THINKING,
+  DROP_STORED_REPLAYS,
   harnessCallMessageId,
   hasHarnessChild,
   takesBlankTurn,
@@ -1159,7 +1161,19 @@ interface NamedRun {
   caller: 'runId' | 'none'
   /** How the last call ends the run. */
   ending: 'answer' | 'structured' | 'approval' | 'error'
+  /** A durable takeover: the second host replays the first call's RUN_STARTED
+   * and tool call marked as stored, and middleware drops them from the live
+   * stream, as withSandbox does. The event log holds that RUN_STARTED. Only
+   * with an adapter that starts its runs and a tool call before the last call. */
+  takeover: boolean
 }
+
+/** Whether the run is a takeover, as the plan allows one. */
+const takesOver = (plan: NamedRun) =>
+  plan.takeover && plan.starts === 'adapter' && plan.calls === 2
+
+/** The chunks of the first call that a takeover replays as stored: RUN_STARTED and the tool call. */
+const STORED_CHUNKS = 4
 
 const namedRun: fc.Arbitrary<NamedRun> = fc.record({
   calls: fc.constantFrom(1 as const, 2 as const),
@@ -1172,6 +1186,7 @@ const namedRun: fc.Arbitrary<NamedRun> = fc.record({
     'approval' as const,
     'error' as const,
   ),
+  takeover: fc.boolean(),
 })
 
 const NAMED_STATES = [
@@ -1182,6 +1197,7 @@ const NAMED_STATES = [
   'a structured-output finalization ends the run',
   'an approval ends the run',
   'the last call fails',
+  'a takeover replays the start of the first call',
 ] as const
 
 /** Whether the adapter names a run of its own: it does, or the caller gave no run id for it to name. */
@@ -1195,10 +1211,16 @@ const namedStates = (plan: NamedRun) => [
   ...(plan.ending === 'structured' ? [NAMED_STATES[4]] : []),
   ...(plan.ending === 'approval' ? [NAMED_STATES[5]] : []),
   ...(plan.ending === 'error' ? [NAMED_STATES[6]] : []),
+  ...(takesOver(plan) ? [NAMED_STATES[7]] : []),
 ]
 
-/** A model whose run events start and name each call's run as the plan says. */
-function namedAdapter(plan: NamedRun): AnyTextAdapter {
+/** A model whose run events start and name each call's run as the plan says.
+ * On a takeover, the first call's stored chunks go to `log` (the event log
+ * holds them) and to chat() marked as stored replays. */
+function namedAdapter(
+  plan: NamedRun,
+  log: (chunk: StreamChunk) => void,
+): AnyTextAdapter {
   let call = 0
   return {
     kind: 'text',
@@ -1271,10 +1293,18 @@ function namedAdapter(plan: NamedRun): AnyTextAdapter {
                 },
                 finish('stop'),
               ]
+      const chunks = [...start, ...body]
+      const stored = takesOver(plan) && n === 1 ? STORED_CHUNKS : 0
       return (async function* () {
         await Promise.resolve()
-        yield* start
-        yield* body
+        for (const [index, chunk] of chunks.entries()) {
+          if (index >= stored) {
+            yield chunk
+            continue
+          }
+          log(chunk)
+          yield asStoredReplay(chunk)
+        }
       })()
     },
     structuredOutput: async () => ({ data: {}, rawText: '{}' }),
@@ -1286,6 +1316,11 @@ async function namedDriver(
   observe: (checkpoint: string, value: unknown) => void,
 ) {
   const runs: Array<{ type: string; runId: string | undefined }> = []
+  // The event log: the stored RUN_STARTED of a takeover, then the live stream.
+  const logged = (chunk: StreamChunk) => {
+    if (chunk.type === EventType.RUN_STARTED)
+      runs.push({ type: chunk.type, runId: chunk.runId })
+  }
   const tools = [
     {
       name: 'lookup',
@@ -1301,8 +1336,9 @@ async function namedDriver(
   ]
   try {
     const stream = chat({
-      adapter: namedAdapter(plan),
+      adapter: namedAdapter(plan, logged),
       threadId: 'desk',
+      ...(takesOver(plan) ? { middleware: [DROP_STORED_REPLAYS] } : {}),
       ...(plan.caller === 'runId' ? { runId: 'run-1' } : {}),
       messages: [{ role: 'user', content: 'Go' }],
       tools,
@@ -1376,11 +1412,11 @@ oracleProperty<NamedRun, NamedExpected>({
   id: 'chat-reload/run-finished-names-the-run',
   law: {
     statement:
-      'For every chat() run, the stream has one RUN_STARTED, and each RUN_FINISHED and RUN_ERROR of the stream names that run, whoever started it: chat(), or the adapter at the start of its first call. This holds also when the adapter names a run of its own on each call, when a structured-output finalization ends the run, when the run waits on an approval, and when the last call fails.',
+      'For every chat() run, the stream has one RUN_STARTED, and each RUN_FINISHED and RUN_ERROR of the stream names that run, whoever started it: chat(), or the adapter at the start of its first call. This holds also when the adapter names a run of its own on each call, when a structured-output finalization ends the run, when the run waits on an approval, and when the last call fails, and on a durable takeover whose event log holds the RUN_STARTED (the stream does not send it again).',
     authority:
       'docs/chat/stream-events.md: a run (runId) spans RUN_STARTED to RUN_FINISHED (or RUN_ERROR), and if the adapter does not send RUN_STARTED first, chat() sends its own. Decision by Tom Beckenham (GitHub tombeckenham), 2026-12-25: every RUN_FINISHED and RUN_ERROR of the stream names the run of its one RUN_STARTED, also when the adapter started that run and names each later call, or the structured finalization, with a run of its own.',
     limits:
-      'One or two model calls; the first of two calls a server tool. The last call fails before any output. The structured finalization uses the fallback stream (an adapter with no structuredOutputStream).',
+      'One or two model calls; the first of two calls a server tool. The last call fails before any output. The structured finalization uses the fallback stream (an adapter with no structuredOutputStream). A takeover replays the RUN_STARTED and tool call of the first call, not its RUN_FINISHED; the run events are those of the event log (the stored RUN_STARTED, then the live stream).',
   },
   owns: [
     'src/activities/chat/index.ts#TextEngine.ofPublicRun',
@@ -1401,6 +1437,7 @@ oracleProperty<NamedRun, NamedExpected>({
           names: 'own',
           caller: 'runId',
           ending: 'answer',
+          takeover: false,
         }),
       },
       {
@@ -1412,6 +1449,7 @@ oracleProperty<NamedRun, NamedExpected>({
           names: 'request',
           caller: 'runId',
           ending: 'answer',
+          takeover: false,
         }),
       },
       {
@@ -1423,6 +1461,7 @@ oracleProperty<NamedRun, NamedExpected>({
           names: 'request',
           caller: 'none',
           ending: 'structured',
+          takeover: false,
         }),
       },
       {
@@ -1434,6 +1473,7 @@ oracleProperty<NamedRun, NamedExpected>({
           names: 'own',
           caller: 'runId',
           ending: 'answer',
+          takeover: false,
         }),
       },
       {
@@ -1445,6 +1485,7 @@ oracleProperty<NamedRun, NamedExpected>({
           names: 'own',
           caller: 'runId',
           ending: 'approval',
+          takeover: false,
         }),
       },
       {
@@ -1456,6 +1497,24 @@ oracleProperty<NamedRun, NamedExpected>({
           names: 'own',
           caller: 'runId',
           ending: 'error',
+          takeover: false,
+        }),
+      },
+      {
+        name: 'a takeover replays the start of a run that the adapter names',
+        enters: [
+          NAMED_STATES[1],
+          NAMED_STATES[2],
+          NAMED_STATES[3],
+          NAMED_STATES[7],
+        ],
+        build: (): NamedRun => ({
+          calls: 2,
+          starts: 'adapter',
+          names: 'own',
+          caller: 'runId',
+          ending: 'answer',
+          takeover: true,
         }),
       },
     ],
