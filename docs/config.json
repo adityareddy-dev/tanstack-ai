@@ -522,7 +522,7 @@
           "label": "OpenTelemetry",
           "to": "advanced/otel",
           "addedAt": "2026-05-08",
-          "updatedAt": "2026-11-19"
+          "updatedAt": "2026-12-25"
         },
         {
           "label": "Compaction",

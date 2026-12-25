@@ -324,9 +324,14 @@ describe('otelMiddleware — iteration span lifecycle', () => {
     expect(iterSpan!.kind).toBe(SpanKind.CLIENT)
     expect(iterSpan!.attributes['gen_ai.operation.name']).toBe('chat')
     expect(iterSpan!.attributes['tanstack.ai.iteration']).toBe(0)
-    expect(iterSpan!.attributes['gen_ai.input.messages']).toBe(
-      JSON.stringify([{ role: 'user', content: 'Describe this scene' }]),
-    )
+    expect(
+      JSON.parse(iterSpan!.attributes['gen_ai.input.messages'] as string),
+    ).toEqual([
+      {
+        role: 'user',
+        parts: [{ type: 'text', content: 'Describe this scene' }],
+      },
+    ])
 
     await mw.onChunk?.(ctx, ev.textContent('{"description":"a sunny park"}'))
     await mw.onChunk?.(
@@ -337,11 +342,14 @@ describe('otelMiddleware — iteration span lifecycle', () => {
         totalTokens: 20,
       }),
     )
-    expect(iterSpan!.attributes['gen_ai.output.messages']).toBe(
-      JSON.stringify([
-        { role: 'assistant', content: '{"description":"a sunny park"}' },
-      ]),
-    )
+    expect(
+      JSON.parse(iterSpan!.attributes['gen_ai.output.messages'] as string),
+    ).toEqual([
+      {
+        role: 'assistant',
+        parts: [{ type: 'text', content: '{"description":"a sunny park"}' }],
+      },
+    ])
     expect(iterSpan!.attributes['gen_ai.usage.input_tokens']).toBe(12)
 
     await mw.onFinish?.(ctx, {
@@ -981,6 +989,85 @@ describe('otelMiddleware — captureContent', () => {
     expect(userEvt.attributes!['content']).toBe('look at this [image]')
   })
 
+  it('puts gen_ai messages in parts and keeps content for Langfuse', async () => {
+    const { tracer, spans } = createFakeTracer()
+    const mw = otelMiddleware({ tracer, captureContent: true })
+    const ctx = makeCtx({ hasTools: true })
+
+    await runToIterationStart(mw, ctx, {
+      systemPrompts: ['Be brief'],
+      messages: [
+        { role: 'user', content: 'Weather in NYC?' },
+        { role: 'tool', content: '70 degrees', toolCallId: 'tc-0' },
+      ],
+    })
+    await mw.onChunk?.(ctx, ev.textContent('Checking again'))
+    await mw.onChunk?.(ctx, finishedChunk('tool_calls'))
+    const toolCall = makeToolCall({
+      id: 'tc-1',
+      function: { name: 'get_weather', arguments: '{"city":"NYC"}' },
+    })
+    await mw.onBeforeToolCall?.(ctx, {
+      toolCall,
+      tool: undefined,
+      args: { city: 'NYC' },
+      toolName: 'get_weather',
+      toolCallId: 'tc-1',
+    })
+    await mw.onAfterToolCall?.(ctx, {
+      toolCall,
+      tool: undefined,
+      toolName: 'get_weather',
+      toolCallId: 'tc-1',
+      ok: true,
+      duration: 5,
+      result: '72 degrees',
+    })
+
+    const [root, iteration, tool] = spans
+    const text = (content: string) => [{ type: 'text', content }]
+    const cases = [
+      {
+        span: iteration!,
+        direction: 'input',
+        messages: [
+          ['system', 'Be brief'],
+          ['user', 'Weather in NYC?'],
+          ['tool', '70 degrees'],
+        ],
+      },
+      {
+        span: iteration!,
+        direction: 'output',
+        messages: [['assistant', 'Checking again']],
+      },
+      {
+        span: tool!,
+        direction: 'input',
+        messages: [['tool', '{"city":"NYC"}']],
+      },
+      { span: tool!, direction: 'output', messages: [['tool', '72 degrees']] },
+    ]
+    for (const { span, direction, messages } of cases) {
+      const read = (key: string) => JSON.parse(span.attributes[key] as string)
+      expect(read(`gen_ai.${direction}.messages`)).toEqual(
+        messages.map(([role, content]) => ({ role, parts: text(content!) })),
+      )
+      expect(read(`langfuse.observation.${direction}`)).toEqual(
+        messages.map(([role, content]) => ({ role, content })),
+      )
+    }
+    // The root span and the trace card mirror the Langfuse shape.
+    for (const direction of ['input', 'output']) {
+      const expected =
+        iteration!.attributes[`langfuse.observation.${direction}`]
+      expect(root!.attributes[`langfuse.observation.${direction}`]).toBe(
+        expected,
+      )
+      expect(root!.attributes[`langfuse.trace.${direction}`]).toBe(expected)
+    }
+  })
+
   it('keeps multimodal parts structured in gen_ai.input.messages', async () => {
     const { tracer, spans } = createFakeTracer()
     const mw = otelMiddleware({
@@ -1023,7 +1110,7 @@ describe('otelMiddleware — captureContent', () => {
     ).toEqual([
       {
         role: 'user',
-        content: [
+        parts: [
           { type: 'text', content: 'describe ***' },
           {
             type: 'uri',
@@ -1686,7 +1773,7 @@ describe('otelMiddleware — media activities', () => {
     expect(input).toEqual([
       {
         role: 'user',
-        content: [
+        parts: [
           { type: 'text', content: 'animate ***' },
           {
             type: 'uri',
@@ -1697,16 +1784,17 @@ describe('otelMiddleware — media activities', () => {
         ],
       },
     ])
-    expect(span.attributes['langfuse.observation.input']).toBe(
-      span.attributes['gen_ai.input.messages'],
-    )
+    // Langfuse reads `content`, so its own attribute keeps that key.
+    expect(
+      JSON.parse(span.attributes['langfuse.observation.input'] as string),
+    ).toEqual([{ role: 'user', content: input[0].parts }])
     const output = JSON.parse(
       span.attributes['gen_ai.output.messages'] as string,
     )
     expect(output).toEqual([
       {
         role: 'assistant',
-        content: [
+        parts: [
           {
             type: 'uri',
             modality: 'video',
@@ -1715,9 +1803,9 @@ describe('otelMiddleware — media activities', () => {
         ],
       },
     ])
-    expect(span.attributes['langfuse.observation.output']).toBe(
-      span.attributes['gen_ai.output.messages'],
-    )
+    expect(
+      JSON.parse(span.attributes['langfuse.observation.output'] as string),
+    ).toEqual([{ role: 'assistant', content: output[0].parts }])
   })
 
   it('captures a 3D model URL with captureContent', async () => {
@@ -1738,7 +1826,7 @@ describe('otelMiddleware — media activities', () => {
     ).toEqual([
       {
         role: 'assistant',
-        content: [
+        parts: [
           {
             type: 'uri',
             modality: 'model3d',
@@ -1764,7 +1852,7 @@ describe('otelMiddleware — media activities', () => {
     ).toEqual([
       {
         role: 'assistant',
-        content: [
+        parts: [
           { type: 'uri', modality: 'image', uri: 'https://cdn.example/a.png' },
           { type: 'text', content: '[image]' },
         ],
@@ -1797,20 +1885,18 @@ describe('otelMiddleware — media activities', () => {
     ).toEqual([
       {
         role: 'user',
-        content: [
+        parts: [
           { type: 'uri', modality: 'audio', uri: 'https://cdn.example/in.mp3' },
         ],
       },
     ])
     expect(
       JSON.parse(spans[1]!.attributes['gen_ai.input.messages'] as string),
-    ).toEqual([
-      { role: 'user', content: [{ type: 'text', content: '[audio]' }] },
-    ])
+    ).toEqual([{ role: 'user', parts: [{ type: 'text', content: '[audio]' }] }])
     expect(
       JSON.parse(spans[0]!.attributes['gen_ai.output.messages'] as string),
     ).toEqual([
-      { role: 'assistant', content: [{ type: 'text', content: 'hello…' }] },
+      { role: 'assistant', parts: [{ type: 'text', content: 'hello…' }] },
     ])
   })
 

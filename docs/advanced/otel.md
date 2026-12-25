@@ -208,6 +208,8 @@ Limits and timing:
 - The assistant text (the `gen_ai.choice` event) is limited to `maxContentLength` characters. The default is 100,000. Longer text is cut and ends with `"…"`. Set `maxContentLength: 0` to remove the limit.
 - The prompt, system, and user events fire from `onConfig` at the start of each iteration. So each iteration span has the full history again, the same as the provider gets it.
 
+Each message in `gen_ai.input.messages` and `gen_ai.output.messages` has a `role` and a list of `parts`, the shape that the OTel GenAI conventions define. The `langfuse.*` attributes hold the same messages in the shape that Langfuse reads: `content` in place of `parts`, and plain text stays a string.
+
 Multimodal messages (images, audio, video, documents) keep their parts in `gen_ai.input.messages`, in the OTel GenAI part shapes:
 
 - Text: `{ "type": "text", "content": "..." }`. `redact` runs on it.

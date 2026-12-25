@@ -267,6 +267,45 @@ function serializeParts(
   return parts
 }
 
+/** A captured message, in the `{ role, content }` shape that Langfuse reads. */
+interface CapturedMessage {
+  role: string
+  content: string | Array<InputPart>
+}
+
+/**
+ * Write captured messages onto a span, once for each kind of reader.
+ *
+ * `gen_ai.*` follows the OTel GenAI semconv, where every message has a `parts`
+ * list. A backend that checks the shape, such as Phoenix, drops the whole
+ * conversation when a message has `content` instead.
+ *
+ * `langfuse.observation.*` keeps `content`. Langfuse checks it before events and
+ * the `gen_ai.*` attributes, so its panels populate reliably. Harmless to other
+ * backends: the attribute is namespaced and unrecognised keys are ignored.
+ *
+ * Returns the Langfuse JSON, for callers that mirror it onto the root span.
+ */
+function setMessages(
+  span: Span,
+  direction: 'input' | 'output',
+  messages: Array<CapturedMessage>,
+): string {
+  span.setAttribute(
+    `gen_ai.${direction}.messages`,
+    JSON.stringify(
+      messages.map(({ role, content }) => ({
+        role,
+        parts:
+          typeof content === 'string' ? [{ type: 'text', content }] : content,
+      })),
+    ),
+  )
+  const langfuseJson = JSON.stringify(messages)
+  span.setAttribute(`langfuse.observation.${direction}`, langfuseJson)
+  return langfuseJson
+}
+
 /** A media reference as a content part, so `serializeParts` can map it. */
 function mediaPart(modality: string, url: unknown): unknown {
   return {
@@ -476,11 +515,9 @@ export function otelMiddleware(
   ): void => {
     const content = serializeParts(parts, redactMediaText)
     if (content.length === 0) return
-    const json = JSON.stringify([
+    setMessages(span, direction, [
       { role: direction === 'input' ? 'user' : 'assistant', content },
     ])
-    span.setAttribute(`gen_ai.${direction}.messages`, json)
-    span.setAttribute(`langfuse.observation.${direction}`, json)
   }
 
   const startMediaSpan = (ctx: GenerationMiddlewareContext): void => {
@@ -568,12 +605,7 @@ export function otelMiddleware(
     const argsBody = normalizeModelToolArgs(modelArgs)
     const redactedArgs = capText(redactContent(argsBody))
     toolSpan.setAttribute('gen_ai.tool.call.arguments', redactedArgs)
-    const toolInputJson = JSON.stringify([
-      { role: 'tool', content: redactedArgs },
-    ])
-    toolSpan.setAttribute('gen_ai.input.messages', toolInputJson)
-    // Langfuse-native (highest priority in Langfuse mapping).
-    toolSpan.setAttribute('langfuse.observation.input', toolInputJson)
+    setMessages(toolSpan, 'input', [{ role: 'tool', content: redactedArgs }])
   }
 
   const ensureToolSpan = (
@@ -871,15 +903,11 @@ export function otelMiddleware(
               })
             }
             if (inputMessages.length > 0) {
-              const inputJson = JSON.stringify(inputMessages)
-              // Current OTel GenAI semconv — Sentry / PostHog / Datadog read
-              // prompt content from this attribute.
-              iterSpan.setAttribute('gen_ai.input.messages', inputJson)
-              // Langfuse-native attribute. Highest priority in Langfuse's OTLP
-              // ingestion (checked before events and gen_ai.input.messages) so
-              // the Input panel populates reliably. Harmless to other backends —
-              // the attribute is namespaced and unrecognised keys are ignored.
-              iterSpan.setAttribute('langfuse.observation.input', inputJson)
+              const langfuseInput = setMessages(
+                iterSpan,
+                'input',
+                inputMessages,
+              )
 
               // Mirror the first iteration's input onto the root span and at
               // trace level so Langfuse fills Input on the trace card and the
@@ -889,9 +917,12 @@ export function otelMiddleware(
               if (state.iterationCount === 0) {
                 state.rootSpan.setAttribute(
                   'langfuse.observation.input',
-                  inputJson,
+                  langfuseInput,
                 )
-                state.rootSpan.setAttribute('langfuse.trace.input', inputJson)
+                state.rootSpan.setAttribute(
+                  'langfuse.trace.input',
+                  langfuseInput,
+                )
               }
             }
           }
@@ -941,24 +972,21 @@ export function otelMiddleware(
 
           if (captureContent && state.assistantTextBuffer.length > 0) {
             const completion = redactContent(state.assistantTextBuffer)
-            const outputJson = JSON.stringify([
-              { role: 'assistant', content: completion },
-            ])
             // Event form (older semconv) — kept for backends that consume it.
             span.addEvent('gen_ai.choice', { content: completion })
             // Attribute form (current semconv) — required by backends like
             // PostHog that read completion content from `gen_ai.output.messages`.
-            span.setAttribute('gen_ai.output.messages', outputJson)
-            // Langfuse-native attribute (highest priority in Langfuse mapping).
-            span.setAttribute('langfuse.observation.output', outputJson)
+            const langfuseOutput = setMessages(span, 'output', [
+              { role: 'assistant', content: completion },
+            ])
             // Mirror to the root span and trace card. Each iteration overwrites,
             // so the final iteration's completion lands on the root — which is
             // the final answer the user saw, not an intermediate tool-call turn.
             state.rootSpan.setAttribute(
               'langfuse.observation.output',
-              outputJson,
+              langfuseOutput,
             )
-            state.rootSpan.setAttribute('langfuse.trace.output', outputJson)
+            state.rootSpan.setAttribute('langfuse.trace.output', langfuseOutput)
             state.assistantTextBuffer = ''
             state.assistantTextBufferTruncated = false
           }
@@ -1080,12 +1108,9 @@ export function otelMiddleware(
             }
             // Output panel of the tool span itself — `gen_ai.output.messages` is
             // what current GenAI semconv consumers (e.g. PostHog) read.
-            const toolOutputJson = JSON.stringify([
+            setMessages(toolSpan, 'output', [
               { role: 'tool', content: redactedBody },
             ])
-            toolSpan.setAttribute('gen_ai.output.messages', toolOutputJson)
-            // Langfuse-native (highest priority in Langfuse mapping).
-            toolSpan.setAttribute('langfuse.observation.output', toolOutputJson)
           }
 
           safeCall('otel.onSpanEnd', () =>

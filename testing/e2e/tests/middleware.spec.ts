@@ -740,7 +740,7 @@ test.describe('Middleware Lifecycle', () => {
     ).toEqual([
       {
         role: 'user',
-        content: [
+        parts: [
           { type: 'text', content: 'describe this' },
           {
             type: 'uri',
@@ -827,13 +827,13 @@ test.describe('Middleware Lifecycle', () => {
     ).toEqual([
       {
         role: 'user',
-        content: [{ type: 'text', content: 'a guitar in a music store' }],
+        parts: [{ type: 'text', content: 'a guitar in a music store' }],
       },
     ])
     expect(
       JSON.parse(mediaSpans[0].attributes['gen_ai.output.messages']),
     ).toEqual([
-      { role: 'assistant', content: [{ type: 'text', content: '[image]' }] },
+      { role: 'assistant', parts: [{ type: 'text', content: '[image]' }] },
     ])
   })
 
@@ -877,15 +877,13 @@ test.describe('Middleware Lifecycle', () => {
     // transcript is the output.
     expect(
       JSON.parse(mediaSpans[0].attributes['gen_ai.input.messages']),
-    ).toEqual([
-      { role: 'user', content: [{ type: 'text', content: '[audio]' }] },
-    ])
+    ).toEqual([{ role: 'user', parts: [{ type: 'text', content: '[audio]' }] }])
     expect(
       JSON.parse(mediaSpans[0].attributes['gen_ai.output.messages']),
     ).toEqual([
       {
         role: 'assistant',
-        content: [
+        parts: [
           {
             type: 'text',
             content: 'I would like to buy a Fender Stratocaster please',
