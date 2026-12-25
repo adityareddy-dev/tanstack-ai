@@ -548,6 +548,7 @@ function createCaptureMeter(captureId: string): Meter {
         value,
         attributes,
         unit: options?.unit,
+        boundaries: options?.advice?.explicitBucketBoundaries,
       })
     },
   })

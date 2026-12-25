@@ -194,6 +194,8 @@ When you give a `Meter`, the middleware records two GenAI-standard histograms:
 - `gen_ai.client.operation.duration` (seconds): recorded **once for each `chat()` call**. It covers all agent-loop iterations and tool calls. On an error or an abort, the record has an `error.type` attribute: the `name` of the thrown error, or `"cancelled"` for an abort.
 - `gen_ai.client.token.usage` (tokens): recorded **once for each iteration**, as two records (input and output), tagged with `gen_ai.token.type`.
 
+The duration histogram has these bucket boundaries, in seconds: 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, 1800, and 3600. To use other boundaries, set a [metric view](https://opentelemetry.io/docs/languages/js/instrumentation/#configure-metric-views) on your `MeterProvider`.
+
 The metric attributes do not include `gen_ai.response.id` and `gen_ai.response.model`. This keeps the number of series low, because request ids and custom model names change on each request.
 
 ### Content capture details

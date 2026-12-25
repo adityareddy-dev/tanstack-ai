@@ -31,6 +31,7 @@ export interface CapturedHistogram {
   value: number
   attributes?: Attributes
   unit?: string
+  boundaries?: Array<number>
 }
 
 export interface OtelCapture {

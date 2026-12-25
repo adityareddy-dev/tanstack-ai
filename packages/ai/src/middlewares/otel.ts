@@ -157,6 +157,16 @@ interface RequestState {
 
 const stateByCtx = new WeakMap<ChatMiddlewareContext, RequestState>()
 
+// Without boundaries the SDK uses its default list (0, 5, 10, 25, ... 10000),
+// which puts every call under five seconds in the same bucket. The values up to
+// 60 come from the GenAI semantic conventions. 120 to 3600 come from their list
+// for agent runs, because this histogram also times agent loops and video jobs
+// that take minutes.
+const DURATION_BUCKETS_SECONDS = [
+  0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, 1800,
+  3600,
+]
+
 const DEFAULT_MAX_CONTENT_LENGTH = 100_000
 const REDACTION_FAILED_SENTINEL = '[redaction_failed]'
 
@@ -388,6 +398,7 @@ export function otelMiddleware(
     {
       description: 'GenAI client operation duration',
       unit: 's',
+      advice: { explicitBucketBoundaries: DURATION_BUCKETS_SECONDS },
     },
   )
   const tokenHistogram = meter?.createHistogram('gen_ai.client.token.usage', {

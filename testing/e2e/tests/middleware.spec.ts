@@ -544,6 +544,11 @@ test.describe('Middleware Lifecycle', () => {
     )
     expect(durationRecords.length).toBe(1)
     expect(durationRecords[0].unit).toBe('s')
+    // Without its own boundaries, every call under five seconds shares a bucket.
+    expect(durationRecords[0].boundaries).toEqual([
+      0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600,
+      1800, 3600,
+    ])
     expect(
       durationRecords[0].attributes['gen_ai.response.model'],
     ).toBeUndefined()

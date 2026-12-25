@@ -583,8 +583,14 @@ describe('otelMiddleware — duration histogram and rollup', () => {
       durationRecords[0]!.attributes!['gen_ai.response.model'],
     ).toBeUndefined()
     expect(durationRecords[0]!.attributes!['error.type']).toBeUndefined()
-    // Histogram options are forwarded to the meter (unit/description).
+    // Histogram options are forwarded to the meter (unit, bucket boundaries).
     expect(durationRecords[0]!.options?.unit).toBe('s')
+    expect(
+      durationRecords[0]!.options?.advice?.explicitBucketBoundaries,
+    ).toEqual([
+      0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600,
+      1800, 3600,
+    ])
     const tokenRecord = records.find(
       (r) => r.name === 'gen_ai.client.token.usage',
     )
