@@ -1,5 +1,18 @@
 # @tanstack/ai
 
+## 1.16.1
+
+### Patch Changes
+
+- [#2642](https://github.com/TanStack/ai/pull/2642) [`527cf12`](https://github.com/TanStack/ai/commit/527cf128cc953e85c1adfb954dd02035a4372ac0) - Await an async validator in the `outputSchema` of a server tool. Before, the tool ran, but the model got the error "Schema validation returned a Promise" in place of the result.
+
+- [#2524](https://github.com/TanStack/ai/pull/2524) [`4f2ed1c`](https://github.com/TanStack/ai/commit/4f2ed1c6153db2ca3b3b148662633a05169dc7de) - Resolve the assistant message owning `toolCallId` before falling back to `getActiveAssistantMessageId()` when applying approval interrupt state in `StreamProcessor`.
+
+- [#2598](https://github.com/TanStack/ai/pull/2598) [`892ab57`](https://github.com/TanStack/ai/commit/892ab57f87120ac5ebbcb281abe8d772c0297f7c) - Do not close a pending tool-call batch on a stray non-`tool` message carrying a `toolCallId`.
+  - `TextEngine.getPendingToolCallsFromMessages`: skips non-`tool` messages with a `toolCallId` and no tool calls of their own, so waiting sibling calls stay pending instead of dropping out and triggering an extra model call.
+  - `transformMessagesForReplay`: keeps the current batch open across those messages so synthetic `'No result provided'` rows are not inserted before the stray row.
+  - An assistant message that declares its own tool calls is still a turn of its own, even when it also carries a `toolCallId`.
+
 ## 1.16.0
 
 ### Minor Changes

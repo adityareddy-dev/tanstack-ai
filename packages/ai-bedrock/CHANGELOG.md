@@ -1,5 +1,15 @@
 # @tanstack/ai-bedrock
 
+## 1.5.2
+
+### Patch Changes
+
+- [#2559](https://github.com/TanStack/ai/pull/2559) [`dd3d00d`](https://github.com/TanStack/ai/commit/dd3d00de9adc3f032874c48d94f5a91e9eb622dc) - Report `model_context_window_exceeded` in Bedrock Converse `structuredOutput` / `structuredOutputStream` and Anthropic `structuredOutput` as a `context_overflow` error instead of returning truncated output or reporting a clean `RUN_FINISHED`.
+
+- Updated dependencies [[`527cf12`](https://github.com/TanStack/ai/commit/527cf128cc953e85c1adfb954dd02035a4372ac0), [`4f2ed1c`](https://github.com/TanStack/ai/commit/4f2ed1c6153db2ca3b3b148662633a05169dc7de), [`a939c32`](https://github.com/TanStack/ai/commit/a939c32bd4b587d67fabba7722038c40240c026e), [`e4085ab`](https://github.com/TanStack/ai/commit/e4085ab5db85e55ba8397d9000ef2cc480e07e23), [`e4085ab`](https://github.com/TanStack/ai/commit/e4085ab5db85e55ba8397d9000ef2cc480e07e23), [`892ab57`](https://github.com/TanStack/ai/commit/892ab57f87120ac5ebbcb281abe8d772c0297f7c)]:
+  - @tanstack/ai@1.16.1
+  - @tanstack/openai-base@1.5.1
+
 ## 1.5.1
 
 ### Patch Changes

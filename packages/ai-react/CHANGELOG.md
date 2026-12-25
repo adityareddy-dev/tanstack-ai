@@ -1,5 +1,15 @@
 # @tanstack/ai-react
 
+## 1.5.1
+
+### Patch Changes
+
+- [#2552](https://github.com/TanStack/ai/pull/2552) [`a285a33`](https://github.com/TanStack/ai/commit/a285a33a57c34294a6e0ff40f4abd86a4db654c8) - Export `selectChatInterrupts` from `@tanstack/ai-client/ui` to filter standalone list interrupts without computing full message selections, and use it in `@tanstack/ai-react` `<Interrupts />`.
+
+- Updated dependencies [[`527cf12`](https://github.com/TanStack/ai/commit/527cf128cc953e85c1adfb954dd02035a4372ac0), [`fae68f7`](https://github.com/TanStack/ai/commit/fae68f7b5cb85eb400606f87301a802d4642efc6), [`7802a97`](https://github.com/TanStack/ai/commit/7802a97e34381209c32d4eb8fc021893c9db3a5f), [`4f2ed1c`](https://github.com/TanStack/ai/commit/4f2ed1c6153db2ca3b3b148662633a05169dc7de), [`a285a33`](https://github.com/TanStack/ai/commit/a285a33a57c34294a6e0ff40f4abd86a4db654c8), [`892ab57`](https://github.com/TanStack/ai/commit/892ab57f87120ac5ebbcb281abe8d772c0297f7c)]:
+  - @tanstack/ai@1.16.1
+  - @tanstack/ai-client@1.7.0
+
 ## 1.5.0
 
 ### Minor Changes

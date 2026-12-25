@@ -1,5 +1,22 @@
 # @tanstack/openai-base
 
+## 1.5.1
+
+### Patch Changes
+
+- [#2645](https://github.com/TanStack/ai/pull/2645) [`a939c32`](https://github.com/TanStack/ai/commit/a939c32bd4b587d67fabba7722038c40240c026e) - Keep string `format` fields inside JSON Schema `default`, `examples`, `const`, and `enum` values. A property named one of those words, including under draft-04 `dependencies`, is still a schema, so an unsupported schema `format` such as `uri` is still removed.
+
+- [#2637](https://github.com/TanStack/ai/pull/2637) [`e4085ab`](https://github.com/TanStack/ai/commit/e4085ab5db85e55ba8397d9000ef2cc480e07e23) - Send screenshots to the Decisions API with `modelOptions.images` in `decide()`. On Node.js, use `openaiResponsesSocket` from `@tanstack/ai-openai/responses-socket` with the optional `ws` peer to reuse one connection across computer tasks. The connection accepts computer calls and function calls such as navigation and accessibility.
+
+  Keep computer call IDs valid when switching models in the same Responses conversation.
+
+- [#2637](https://github.com/TanStack/ai/pull/2637) [`e4085ab`](https://github.com/TanStack/ai/commit/e4085ab5db85e55ba8397d9000ef2cc480e07e23) - A failed computer call with no earlier screenshot now sends a blank placeholder image. Before, the Responses API refused the request because the call output had no image.
+
+  Text that a computer tool returns beside its screenshot now reaches the model in a user message after the call output.
+
+- Updated dependencies [[`527cf12`](https://github.com/TanStack/ai/commit/527cf128cc953e85c1adfb954dd02035a4372ac0), [`4f2ed1c`](https://github.com/TanStack/ai/commit/4f2ed1c6153db2ca3b3b148662633a05169dc7de), [`892ab57`](https://github.com/TanStack/ai/commit/892ab57f87120ac5ebbcb281abe8d772c0297f7c)]:
+  - @tanstack/ai@1.16.1
+
 ## 1.5.0
 
 ### Minor Changes
